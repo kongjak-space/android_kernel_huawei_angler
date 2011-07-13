@@ -1963,19 +1963,19 @@ out_free_group_list:
 	return retval;
 }
 
-static int cgroup_allow_attach(struct cgroup *cgrp, struct cgroup_taskset *tset)
+static int cgroup_allow_attach(struct cgroup *cgrp, struct task_struct *task)
 {
 	struct cgroup_subsys *ss;
-	int ret;
+	int ssid, ret;
 
-	for_each_subsys(cgrp->root, ss) {
-		if (ss->allow_attach) {
-			ret = ss->allow_attach(cgrp, tset);
-			if (ret)
-				return ret;
-		} else {
+	for_each_subsys(ss, ssid) {
+		if (ss->root != cgrp->root)
+			continue;
+		if (!ss->allow_attach)
 			return -EACCES;
-		}
+		ret = ss->allow_attach(task);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
@@ -2016,10 +2016,7 @@ retry_find_task:
 			 * if the default permission check fails, give each
 			 * cgroup a chance to extend the permission check
 			 */
-			struct cgroup_taskset tset = { };
-			tset.single.task = tsk;
-			tset.single.cgrp = cgrp;
-			ret = cgroup_allow_attach(cgrp, &tset);
+			ret = cgroup_allow_attach(cgrp, tsk);
 			if (ret) {
 				rcu_read_unlock();
 				goto out_unlock_cgroup;

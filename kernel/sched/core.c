@@ -10143,21 +10143,9 @@ static void cpu_cgroup_css_offline(struct cgroup_subsys_state *css)
 	sched_offline_group(tg);
 }
 
-static int
-cpu_cgroup_allow_attach(struct cgroup *cgrp, struct cgroup_taskset *tset)
+static int cpu_cgroup_allow_attach(struct task_struct *task)
 {
-	const struct cred *cred = current_cred(), *tcred;
-	struct task_struct *task;
-
-	cgroup_taskset_for_each(task, cgrp, tset) {
-		tcred = __task_cred(task);
-
-		if ((current != task) && !capable(CAP_SYS_NICE) &&
-		    cred->euid != tcred->uid && cred->euid != tcred->suid)
-			return -EACCES;
-	}
-
-	return 0;
+	return current == task || capable(CAP_SYS_NICE) ? 0 : -EACCES;
 }
 
 static int cpu_cgroup_can_attach(struct cgroup_subsys_state *css,
