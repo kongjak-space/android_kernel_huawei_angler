@@ -452,7 +452,7 @@ static int propagate_exception(struct dev_cgroup *devcg_root,
 		struct dev_cgroup *devcg = css_to_devcgroup(pos);
 
 		/* The mutex keeps online descendants alive outside RCU. */
-		if (!is_devcg_online(devcg))
+		if (pos == &devcg_root->css || !is_devcg_online(devcg))
 			continue;
 
 		rcu_read_unlock();
