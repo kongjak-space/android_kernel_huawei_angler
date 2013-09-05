@@ -1156,7 +1156,7 @@ int d_set_mounted(struct dentry *dentry)
 		dentry->d_flags |= DCACHE_MOUNTED;
 		ret = 0;
 	}
- 	spin_unlock(&dentry->d_lock);
+	spin_unlock(&dentry->d_lock);
 out:
 	write_sequnlock(&rename_lock);
 	return ret;
@@ -1169,14 +1169,14 @@ out:
  * whenever the d_subdirs list is non-empty and continue
  * searching.
  *
- * It returns zero iff there are no unused children,
- * otherwise  it returns the number of children moved to
- * the end of the unused list. This may not be the total
- * number of unused children, because select_parent can
- * drop the lock and return early due to latency
- * constraints.
+ * Returns the number of dentries moved to the dispose list. This can be
+ * less than the total number of unused children if the walk yields.
+ * With @check_mounts, returns -EBUSY on finding a mountpoint, or unhashes
+ * @parent after a complete walk that found nothing to dispose of.
+ * The caller must drain the dispose list even when returning -EBUSY.
  */
-static int select_parent(struct dentry *parent, struct list_head *dispose)
+static int select_parent(struct dentry *parent, struct list_head *dispose,
+			 bool check_mounts)
 {
 	struct dentry *this_parent;
 	struct list_head *next;
@@ -1188,6 +1188,10 @@ static int select_parent(struct dentry *parent, struct list_head *dispose)
 again:
 	this_parent = parent;
 	spin_lock(&this_parent->d_lock);
+	if (check_mounts && d_mountpoint(parent)) {
+		found = -EBUSY;
+		goto out_unlock;
+	}
 repeat:
 	next = this_parent->d_subdirs.next;
 resume:
@@ -1197,6 +1201,11 @@ resume:
 		next = tmp->next;
 
 		spin_lock_nested(&dentry->d_lock, DENTRY_D_LOCK_NESTED);
+		if (check_mounts && d_mountpoint(dentry)) {
+			spin_unlock(&dentry->d_lock);
+			found = -EBUSY;
+			goto out_unlock;
+		}
 
 		/*
 		 * move only zero ref count dentries to the dispose list.
@@ -1265,8 +1274,15 @@ ascend:
 out:
 	if (!locked && read_seqretry(&rename_lock, seq))
 		goto rename_retry;
-	spin_unlock(&this_parent->d_lock);
+	if (check_mounts && !found) {
+		if (d_mountpoint(parent))
+			found = -EBUSY;
+		else
+			__d_drop(parent);
+	}
 	rcu_read_unlock();
+out_unlock:
+	spin_unlock(&this_parent->d_lock);
 	if (locked)
 		write_sequnlock(&rename_lock);
 	return found;
@@ -1294,12 +1310,44 @@ void shrink_dcache_parent(struct dentry * parent)
 	LIST_HEAD(dispose);
 	int found;
 
-	while ((found = select_parent(parent, &dispose)) != 0) {
+	while ((found = select_parent(parent, &dispose, false)) != 0) {
 		shrink_dentry_list(&dispose);
 		cond_resched();
 	}
 }
 EXPORT_SYMBOL(shrink_dcache_parent);
+
+/**
+ * check_submounts_and_drop - prune dcache, check for submounts and drop
+ * @dentry: dentry to prune and drop
+ *
+ * Return -EBUSY if the dentry or a descendant is mounted on. Otherwise,
+ * unhash the dentry atomically with respect to d_set_mounted() and return 0.
+ */
+int check_submounts_and_drop(struct dentry *dentry)
+{
+	int ret;
+
+	/* Negative dentries can be dropped without further checks. */
+	if (!dentry->d_inode) {
+		d_drop(dentry);
+		return 0;
+	}
+
+	for (;;) {
+		LIST_HEAD(dispose);
+
+		ret = select_parent(dentry, &dispose, true);
+		if (!list_empty(&dispose))
+			shrink_dentry_list(&dispose);
+
+		if (ret <= 0)
+			return ret;
+
+		cond_resched();
+	}
+}
+EXPORT_SYMBOL(check_submounts_and_drop);
 
 /**
  * __d_alloc	-	allocate a dcache entry
