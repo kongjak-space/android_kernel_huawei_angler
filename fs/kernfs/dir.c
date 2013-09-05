@@ -463,6 +463,13 @@ static int kernfs_dop_revalidate(struct dentry *dentry, unsigned int flags)
 out_bad:
 	mutex_unlock(&kernfs_mutex);
 out_bad_unlocked:
+	/*
+	 * The old VFS d_invalidate() cannot protect submounts. Keep the
+	 * dentry valid if an atomic check cannot drop it.
+	 */
+	if (check_submounts_and_drop(dentry))
+		return 1;
+
 	return 0;
 }
 
