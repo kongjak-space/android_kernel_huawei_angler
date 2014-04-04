@@ -1498,6 +1498,7 @@ static struct dentry *cgroup_mount(struct file_system_type *fs_type,
 	struct cgroupfs_root *root;
 	struct cgroup_sb_opts opts;
 	struct dentry *dentry;
+	bool new_sb;
 	int ret;
 
 	mutex_lock(&cgroup_tree_mutex);
@@ -1571,8 +1572,8 @@ out_unlock:
 		return ERR_PTR(ret);
 
 	dentry = kernfs_mount(fs_type, flags, root->kf_root,
-			      CGROUP_SUPER_MAGIC, NULL);
-	if (IS_ERR(dentry))
+			      CGROUP_SUPER_MAGIC, &new_sb);
+	if (IS_ERR(dentry) || !new_sb)
 		cgroup_put_root(root);
 	return dentry;
 }
