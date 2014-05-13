@@ -2355,6 +2355,20 @@ static int cgroup_procs_write(struct cgroup_subsys_state *css,
 	return attach_task_by_pid(css->cgroup, tgid, true);
 }
 
+static ssize_t cgroup_dfl_procs_write(struct kernfs_open_file *of, char *buf,
+				      size_t nbytes, loff_t off)
+{
+	u64 pid;
+	int ret;
+
+	ret = kstrtoull(buf, 0, &pid);
+	if (!ret && pid > INT_MAX)
+		ret = -EINVAL;
+	if (!ret)
+		ret = attach_task_by_pid(of_css(of)->cgroup, pid, true);
+	return ret ?: nbytes;
+}
+
 static int cgroup_release_agent_write(struct cgroup_subsys_state *css,
 				      struct cftype *cft, char *buffer)
 {
@@ -4009,7 +4023,7 @@ static struct cftype cgroup_dfl_base_files[] = {
 		.seq_stop = cgroup_pidlist_stop,
 		.seq_show = cgroup_pidlist_show,
 		.private = CGROUP_FILE_PROCS,
-		.write_u64 = cgroup_procs_write,
+		.write = cgroup_dfl_procs_write,
 		.mode = S_IRUGO | S_IWUSR,
 	},
 	{
