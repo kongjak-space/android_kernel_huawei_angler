@@ -4721,8 +4721,8 @@ int __init cgroup_init(void)
 		 * cftype registration needs kmalloc and can't be done
 		 * during early_init.  Register base cftypes separately.
 		 */
-		if (ss->base_cftypes)
-			WARN_ON(cgroup_add_cftypes(ss, ss->base_cftypes));
+		if (ss->legacy_cftypes)
+			WARN_ON(cgroup_add_cftypes(ss, ss->legacy_cftypes));
 	}
 
 	cgroup_kobj = kobject_create_and_add("cgroup", fs_kobj);
@@ -5321,7 +5321,7 @@ static struct cftype debug_files[] =  {
 struct cgroup_subsys debug_cgrp_subsys = {
 	.css_alloc = debug_css_alloc,
 	.css_free = debug_css_free,
-	.base_cftypes = debug_files,
+	.legacy_cftypes = debug_files,
 };
 #endif /* CONFIG_CGROUP_DEBUG */
 
