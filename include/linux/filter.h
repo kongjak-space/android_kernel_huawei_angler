@@ -350,8 +350,7 @@ static inline int sk_filter(struct sock *sk, struct sk_buff *skb)
 	return sk_filter_trim_cap(sk, skb, 1);
 }
 
-#define sk_filter_proglen(fprog)	((fprog)->len * sizeof((fprog)->filter[0]))
-
+#define bpf_classic_proglen(fprog)	((fprog)->len * sizeof((fprog)->filter[0]))
 
 void sk_filter_select_runtime(struct sk_filter *fp);
 void sk_filter_free(struct sk_filter *fp);
