@@ -867,6 +867,7 @@ void bpf_jit_compile(struct bpf_prog *fp)
 			print_fn_code(jit.start, jit.mid - jit.start);
 	}
 	if (jit.start) {
+		set_memory_ro((unsigned long)header, header->pages);
 		fp->bpf_func = (void *) jit.start;
 		fp->jited = 1;
 	}
@@ -880,8 +881,11 @@ void bpf_jit_free(struct bpf_prog *fp)
 	struct bpf_binary_header *header = (void *)addr;
 
 	if (!fp->jited)
-		return;
-	work = (struct work_struct *)fp->bpf_func;
-	INIT_WORK(work, jit_free_defer);
-	schedule_work(work);
+		goto free_filter;
+
+	set_memory_rw(addr, header->pages);
+	module_free(NULL, header);
+
+free_filter:
+	bpf_prog_unlock_free(fp);
 }

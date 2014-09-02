@@ -689,20 +689,10 @@ out:
 	return;
 }
 
-static void jit_free_defer(struct work_struct *arg)
-{
-	module_free(NULL, arg);
-}
-
-/* run from softirq, we must use a work_struct to call
- * module_free() from process context
- */
 void bpf_jit_free(struct bpf_prog *fp)
 {
-	if (fp->jited) {
-		struct work_struct *work = (struct work_struct *)fp->bpf_func;
+	if (fp->jited)
+		module_free(NULL, fp->bpf_func);
 
-		INIT_WORK(work, jit_free_defer);
-		schedule_work(work);
-	}
+	bpf_prog_unlock_free(fp);
 }

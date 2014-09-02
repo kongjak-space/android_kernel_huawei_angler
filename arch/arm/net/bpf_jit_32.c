@@ -923,19 +923,10 @@ out:
 	return;
 }
 
-static void bpf_jit_free_worker(struct work_struct *work)
-{
-	module_free(NULL, work);
-}
-
 void bpf_jit_free(struct bpf_prog *fp)
 {
-	struct work_struct *work;
+	if (fp->jited)
+		module_free(NULL, fp->bpf_func);
 
-	if (fp->jited) {
-		work = (struct work_struct *)fp->bpf_func;
-
-		INIT_WORK(work, bpf_jit_free_worker);
-		schedule_work(work);
-	}
+	bpf_prog_unlock_free(fp);
 }
