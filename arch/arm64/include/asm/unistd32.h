@@ -792,4 +792,7 @@ __SYSCALL(__NR_renameat2, sys_ni_syscall)
 __SYSCALL(__NR_seccomp, sys_seccomp)
 #define __NR_getrandom 384
 __SYSCALL(__NR_getrandom, sys_getrandom)
-
+/* Keep the unimplemented compat memfd_create slot at 385. */
+__SYSCALL(385, sys_ni_syscall)
+#define __NR_bpf 386
+__SYSCALL(__NR_bpf, sys_bpf)
