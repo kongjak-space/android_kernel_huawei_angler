@@ -7476,7 +7476,7 @@ bool mem_cgroup_low(struct mem_cgroup *root, struct mem_cgroup *memcg)
 	if (memcg == root_mem_cgroup)
 		return false;
 
-	if (res_counter_read_u64(&memcg->res, RES_USAGE) / PAGE_SIZE >
+	if (res_counter_read_u64(&memcg->res, RES_USAGE) / PAGE_SIZE >=
 	    ACCESS_ONCE(memcg->low))
 		return false;
 
@@ -7486,7 +7486,7 @@ bool mem_cgroup_low(struct mem_cgroup *root, struct mem_cgroup *memcg)
 		if (memcg == root_mem_cgroup)
 			break;
 
-		if (res_counter_read_u64(&memcg->res, RES_USAGE) / PAGE_SIZE >
+		if (res_counter_read_u64(&memcg->res, RES_USAGE) / PAGE_SIZE >=
 		    ACCESS_ONCE(memcg->low))
 			return false;
 	}
