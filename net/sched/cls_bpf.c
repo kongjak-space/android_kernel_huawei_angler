@@ -16,6 +16,7 @@
 #include <linux/types.h>
 #include <linux/skbuff.h>
 #include <linux/filter.h>
+#include <linux/bpf.h>
 #include <net/rtnetlink.h>
 #include <net/pkt_cls.h>
 #include <net/sock.h>
@@ -32,6 +33,7 @@ struct cls_bpf_head {
 struct cls_bpf_prog {
 	struct bpf_prog *filter;
 	struct sock_filter *bpf_ops;
+	char *bpf_name;
 	struct tcf_exts exts;
 	struct tcf_result res;
 	struct list_head link;
@@ -41,6 +43,8 @@ struct cls_bpf_prog {
 
 static const struct nla_policy bpf_policy[TCA_BPF_MAX + 1] = {
 	[TCA_BPF_CLASSID]	= { .type = NLA_U32 },
+	[TCA_BPF_FD]		= { .type = NLA_U32 },
+	[TCA_BPF_NAME]		= { .type = NLA_NUL_STRING, .len = 256 },
 	[TCA_BPF_OPS_LEN]	= { .type = NLA_U16 },
 	[TCA_BPF_OPS]		= { .type = NLA_BINARY,
 				    .len = sizeof(struct sock_filter) * BPF_MAXINSNS },
@@ -59,7 +63,11 @@ static int cls_bpf_classify(struct sk_buff *skb, const struct tcf_proto *tp,
 	int ret;
 
 	list_for_each_entry(prog, &head->plist, link) {
-		int filter_res = BPF_PROG_RUN(prog->filter, skb);
+		int filter_res;
+
+		rcu_read_lock();
+		filter_res = BPF_PROG_RUN(prog->filter, skb);
+		rcu_read_unlock();
 
 		if (filter_res == 0)
 			continue;
@@ -97,9 +105,13 @@ static void cls_bpf_delete_prog(struct tcf_proto *tp, struct cls_bpf_prog *prog)
 	tcf_unbind_filter(tp, &prog->res);
 	tcf_exts_destroy(tp, &prog->exts);
 
-	bpf_prog_destroy(prog->filter);
+	if (prog->bpf_ops)
+		bpf_prog_destroy(prog->filter);
+	else
+		bpf_prog_put(prog->filter);
 
 	kfree(prog->bpf_ops);
+	kfree(prog->bpf_name);
 	kfree(prog);
 }
 
@@ -158,73 +170,72 @@ static void cls_bpf_put(struct tcf_proto *tp, unsigned long f)
 {
 }
 
-static int cls_bpf_modify_existing(struct net *net, struct tcf_proto *tp,
-				   struct cls_bpf_prog *prog,
-				   unsigned long base, struct nlattr **tb,
-				   struct nlattr *est)
+static int cls_bpf_configure(struct net *net, struct tcf_proto *tp,
+			     struct cls_bpf_prog *prog, unsigned long base,
+			     struct nlattr **tb, struct nlattr *est)
 {
-	struct sock_filter *bpf_ops, *bpf_old;
-	struct tcf_exts exts;
-	struct sock_fprog_kern tmp;
-	struct bpf_prog *fp, *fp_old;
-	u16 bpf_size, bpf_len;
-	u32 classid;
+	bool classic = tb[TCA_BPF_OPS_LEN] && tb[TCA_BPF_OPS];
+	bool extended = tb[TCA_BPF_FD] != NULL;
 	int ret;
 
-	if (!tb[TCA_BPF_OPS_LEN] || !tb[TCA_BPF_OPS] || !tb[TCA_BPF_CLASSID])
+	if (classic == extended ||
+	    (!!tb[TCA_BPF_OPS_LEN] != !!tb[TCA_BPF_OPS]) ||
+	    (tb[TCA_BPF_NAME] && !extended) || !tb[TCA_BPF_CLASSID])
 		return -EINVAL;
 
-	ret = tcf_exts_validate(net, tp, tb, est, &exts, &bpf_ext_map);
-	if (ret < 0)
+	ret = tcf_exts_validate(net, tp, tb, est, &prog->exts, &bpf_ext_map);
+	if (ret)
 		return ret;
 
-	classid = nla_get_u32(tb[TCA_BPF_CLASSID]);
-	bpf_len = nla_get_u16(tb[TCA_BPF_OPS_LEN]);
-	if (bpf_len > BPF_MAXINSNS || bpf_len == 0) {
-		ret = -EINVAL;
-		goto errout;
+	if (extended) {
+		prog->filter = bpf_prog_get_type(nla_get_u32(tb[TCA_BPF_FD]),
+						 BPF_PROG_TYPE_SCHED_CLS);
+		if (IS_ERR(prog->filter)) {
+			ret = PTR_ERR(prog->filter);
+			goto destroy_exts;
+		}
+
+		if (tb[TCA_BPF_NAME]) {
+			prog->bpf_name = kstrdup(nla_data(tb[TCA_BPF_NAME]),
+						 GFP_KERNEL);
+			if (!prog->bpf_name) {
+				bpf_prog_put(prog->filter);
+				ret = -ENOMEM;
+				goto destroy_exts;
+			}
+		}
+	} else {
+		struct sock_fprog_kern fprog;
+		u16 len = nla_get_u16(tb[TCA_BPF_OPS_LEN]);
+		u32 size = len * sizeof(struct sock_filter);
+
+		if (!len || len > BPF_MAXINSNS || size != nla_len(tb[TCA_BPF_OPS])) {
+			ret = -EINVAL;
+			goto destroy_exts;
+		}
+
+		prog->bpf_ops = kmemdup(nla_data(tb[TCA_BPF_OPS]), size, GFP_KERNEL);
+		if (!prog->bpf_ops) {
+			ret = -ENOMEM;
+			goto destroy_exts;
+		}
+		prog->bpf_len = len;
+		fprog.len = len;
+		fprog.filter = prog->bpf_ops;
+		ret = bpf_prog_create(&prog->filter, &fprog);
+		if (ret) {
+			kfree(prog->bpf_ops);
+			goto destroy_exts;
+		}
 	}
 
-	bpf_size = bpf_len * sizeof(*bpf_ops);
-	bpf_ops = kzalloc(bpf_size, GFP_KERNEL);
-	if (bpf_ops == NULL) {
-		ret = -ENOMEM;
-		goto errout;
-	}
-
-	memcpy(bpf_ops, nla_data(tb[TCA_BPF_OPS]), bpf_size);
-
-	tmp.len = bpf_len;
-	tmp.filter = bpf_ops;
-
-	ret = bpf_prog_create(&fp, &tmp);
-	if (ret)
-		goto errout_free;
-
-	tcf_tree_lock(tp);
-	fp_old = prog->filter;
-	bpf_old = prog->bpf_ops;
-
-	prog->bpf_len = bpf_len;
-	prog->bpf_ops = bpf_ops;
-	prog->filter = fp;
-	prog->res.classid = classid;
-	tcf_tree_unlock(tp);
-
+	prog->res.classid = nla_get_u32(tb[TCA_BPF_CLASSID]);
 	tcf_bind_filter(tp, &prog->res, base);
-	tcf_exts_change(tp, &prog->exts, &exts);
-
-	if (fp_old)
-		bpf_prog_destroy(fp_old);
-	if (bpf_old)
-		kfree(bpf_old);
 
 	return 0;
 
-errout_free:
-	kfree(bpf_ops);
-errout:
-	tcf_exts_destroy(tp, &exts);
+destroy_exts:
+	tcf_exts_destroy(tp, &prog->exts);
 	return ret;
 }
 
@@ -249,7 +260,8 @@ static int cls_bpf_change(struct net *net, struct sk_buff *in_skb,
 			  unsigned long *arg)
 {
 	struct cls_bpf_head *head = tp->root;
-	struct cls_bpf_prog *prog = (struct cls_bpf_prog *) *arg;
+	struct cls_bpf_prog *old = (struct cls_bpf_prog *) *arg;
+	struct cls_bpf_prog *prog;
 	struct nlattr *tb[TCA_BPF_MAX + 1];
 	int ret;
 
@@ -260,11 +272,10 @@ static int cls_bpf_change(struct net *net, struct sk_buff *in_skb,
 	if (ret < 0)
 		return ret;
 
-	if (prog != NULL) {
-		if (handle && prog->handle != handle)
+	if (old) {
+		if (handle && old->handle != handle)
 			return -EINVAL;
-		return cls_bpf_modify_existing(net, tp, prog, base, tb,
-					       tca[TCA_RATE]);
+		handle = old->handle;
 	}
 
 	prog = kzalloc(sizeof(*prog), GFP_KERNEL);
@@ -280,20 +291,25 @@ static int cls_bpf_change(struct net *net, struct sk_buff *in_skb,
 		goto errout;
 	}
 
-	ret = cls_bpf_modify_existing(net, tp, prog, base, tb, tca[TCA_RATE]);
+	ret = cls_bpf_configure(net, tp, prog, base, tb, tca[TCA_RATE]);
 	if (ret < 0)
 		goto errout;
 
 	tcf_tree_lock(tp);
-	list_add(&prog->link, &head->plist);
+	if (old)
+		list_replace(&old->link, &prog->link);
+	else
+		list_add(&prog->link, &head->plist);
 	tcf_tree_unlock(tp);
+
+	if (old)
+		cls_bpf_delete_prog(tp, old);
 
 	*arg = (unsigned long) prog;
 
 	return 0;
 errout:
-	if (*arg == 0UL && prog)
-		kfree(prog);
+	kfree(prog);
 
 	return ret;
 }
@@ -315,15 +331,18 @@ static int cls_bpf_dump(struct tcf_proto *tp, unsigned long fh,
 
 	if (nla_put_u32(skb, TCA_BPF_CLASSID, prog->res.classid))
 		goto nla_put_failure;
-	if (nla_put_u16(skb, TCA_BPF_OPS_LEN, prog->bpf_len))
+	if (prog->bpf_ops) {
+		if (nla_put_u16(skb, TCA_BPF_OPS_LEN, prog->bpf_len))
+			goto nla_put_failure;
+		nla = nla_reserve(skb, TCA_BPF_OPS,
+				  prog->bpf_len * sizeof(struct sock_filter));
+		if (!nla)
+			goto nla_put_failure;
+		memcpy(nla_data(nla), prog->bpf_ops, nla_len(nla));
+	} else if (prog->bpf_name &&
+		   nla_put_string(skb, TCA_BPF_NAME, prog->bpf_name)) {
 		goto nla_put_failure;
-
-	nla = nla_reserve(skb, TCA_BPF_OPS, prog->bpf_len *
-			  sizeof(struct sock_filter));
-	if (nla == NULL)
-		goto nla_put_failure;
-
-	memcpy(nla_data(nla), prog->bpf_ops, nla_len(nla));
+	}
 
 	if (tcf_exts_dump(skb, &prog->exts, &bpf_ext_map) < 0)
 		goto nla_put_failure;
