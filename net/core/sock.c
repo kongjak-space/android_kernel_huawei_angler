@@ -982,21 +982,26 @@ void cred_to_ucred(struct pid *pid, const struct cred *cred,
 }
 EXPORT_SYMBOL_GPL(cred_to_ucred);
 
-u64 sock_gen_cookie(struct sock *sk)
+u64 sock_gen_cookie_cell(atomic64_t *cell)
 {
 	static atomic64_t cookie_gen = ATOMIC64_INIT(0);
-	u64 cookie = atomic64_read(&sk->sk_cookie);
+	u64 cookie = atomic64_read(cell);
 
 	while (!cookie) {
 		u64 next = atomic64_inc_return(&cookie_gen);
 
 		if (!next)
 			continue;
-		cookie = atomic64_cmpxchg(&sk->sk_cookie, 0, next);
+		cookie = atomic64_cmpxchg(cell, 0, next);
 		if (!cookie)
 			return next;
 	}
 	return cookie;
+}
+
+u64 sock_gen_cookie(struct sock *sk)
+{
+	return sock_gen_cookie_cell(&sk->sk_cookie);
 }
 
 int sock_getsockopt(struct socket *sock, int level, int optname,

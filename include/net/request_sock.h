@@ -60,6 +60,7 @@ struct request_sock {
 	unsigned long			expires;
 	const struct request_sock_ops	*rsk_ops;
 	struct sock			*sk;
+	atomic64_t			cookie;
 	u32				secid;
 	u32				peer_secid;
 };
@@ -68,8 +69,10 @@ static inline struct request_sock *reqsk_alloc(const struct request_sock_ops *op
 {
 	struct request_sock *req = kmem_cache_alloc(ops->slab, GFP_ATOMIC);
 
-	if (req != NULL)
+	if (req != NULL) {
 		req->rsk_ops = ops;
+		atomic64_set(&req->cookie, 0);
+	}
 
 	return req;
 }
