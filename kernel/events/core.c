@@ -41,6 +41,8 @@
 #include <linux/mm_types.h>
 #include <linux/cgroup.h>
 #include <linux/compat.h>
+#include <linux/bpf.h>
+#include <linux/filter.h>
 
 #include "internal.h"
 
@@ -3698,6 +3700,36 @@ static int perf_event_set_output(struct perf_event *event,
 				 struct perf_event *output_event);
 static int perf_event_set_filter(struct perf_event *event, void __user *arg);
 
+#ifdef CONFIG_BPF_EVENTS
+static int perf_event_set_bpf_prog(struct perf_event *event, u32 prog_fd)
+{
+	struct bpf_prog *prog;
+	unsigned int ctx_size;
+	int ret;
+
+	if (event->attr.type != PERF_TYPE_TRACEPOINT)
+		return -EINVAL;
+
+	ctx_size = event->tp_event->class->bpf_ctx_size;
+	if (!ctx_size)
+		return -EINVAL;
+
+	prog = bpf_prog_get_type(prog_fd, BPF_PROG_TYPE_TRACEPOINT);
+	if (IS_ERR(prog))
+		return PTR_ERR(prog);
+
+	if (prog->aux->max_ctx_offset > ctx_size) {
+		bpf_prog_put(prog);
+		return -EACCES;
+	}
+
+	ret = perf_event_attach_bpf_prog(event, prog);
+	if (ret)
+		bpf_prog_put(prog);
+	return ret;
+}
+#endif
+
 static long _perf_ioctl(struct perf_event *event, unsigned int cmd, unsigned long arg)
 {
 	void (*func)(struct perf_event *);
@@ -3740,6 +3772,11 @@ static long _perf_ioctl(struct perf_event *event, unsigned int cmd, unsigned lon
 
 	case PERF_EVENT_IOC_SET_FILTER:
 		return perf_event_set_filter(event, (void __user *)arg);
+
+#ifdef CONFIG_BPF_EVENTS
+	case PERF_EVENT_IOC_SET_BPF:
+		return perf_event_set_bpf_prog(event, arg);
+#endif
 
 	default:
 		return -ENOTTY;
