@@ -1455,6 +1455,11 @@ static int fmeter_getrate(struct fmeter *fmp)
 	return val;
 }
 
+static int cpuset_allow_attach(struct task_struct *task)
+{
+	return current == task || capable(CAP_SYS_ADMIN) ? 0 : -EACCES;
+}
+
 /* Called by cgroups to determine if a cpuset is usable; cpuset_mutex held */
 static int cpuset_can_attach(struct cgroup_subsys_state *css,
 			     struct cgroup_taskset *tset)
