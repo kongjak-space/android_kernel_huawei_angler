@@ -2815,7 +2815,7 @@ again:
 	 * If the hierarchy is above the normal consumption range,
 	 * make the charging task trim its excess contribution.
 	 */
-	if (cgroup_on_dfl(memcg->css.cgroup)) {
+	if ((gfp_mask & __GFP_WAIT) && cgroup_on_dfl(memcg->css.cgroup)) {
 		struct mem_cgroup *pos = memcg;
 
 		do {
