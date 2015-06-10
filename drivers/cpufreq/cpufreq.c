@@ -37,7 +37,6 @@
  */
 static struct cpufreq_driver *cpufreq_driver;
 static DEFINE_PER_CPU(struct cpufreq_policy *, cpufreq_cpu_data);
-static DEFINE_PER_CPU(struct cpufreq_policy *, cpufreq_cpu_data_fallback);
 static DEFINE_RWLOCK(cpufreq_driver_lock);
 DEFINE_MUTEX(cpufreq_governor_lock);
 static LIST_HEAD(cpufreq_policy_list);
@@ -762,21 +761,40 @@ void cpufreq_sysfs_remove_file(const struct attribute *attr)
 }
 EXPORT_SYMBOL(cpufreq_sysfs_remove_file);
 
+static int add_cpu_dev_symlink(struct cpufreq_policy *policy,
+			       struct device *dev)
+{
+	if (!dev)
+		return -ENODEV;
+
+	pr_debug("%s: Adding symlink for CPU: %u\n", __func__, dev->id);
+	return sysfs_create_link(&dev->kobj, &policy->kobj, "cpufreq");
+}
+
+static void remove_cpu_dev_symlink(struct device *dev)
+{
+	pr_debug("%s: Removing symlink for CPU: %u\n", __func__, dev->id);
+	sysfs_remove_link(&dev->kobj, "cpufreq");
+}
+
 /* symlink affected CPUs */
 static int cpufreq_add_dev_symlink(struct cpufreq_policy *policy)
 {
-	unsigned int j;
-	int ret = 0;
+	unsigned int j, i;
+	int ret;
 
 	for_each_cpu(j, policy->cpus) {
-		struct device *cpu_dev;
-
-		pr_debug("Adding link for CPU: %u\n", j);
-		cpu_dev = get_cpu_device(j);
-		ret = sysfs_create_link(&cpu_dev->kobj, &policy->kobj,
-					"cpufreq");
+		ret = add_cpu_dev_symlink(policy, get_cpu_device(j));
 		if (ret)
+			goto unwind;
+	}
+	return 0;
+
+unwind:
+	for_each_cpu(i, policy->cpus) {
+		if (i == j)
 			break;
+		remove_cpu_dev_symlink(get_cpu_device(i));
 	}
 	return ret;
 }
@@ -857,11 +875,16 @@ static int cpufreq_add_policy_cpu(struct cpufreq_policy *policy,
 	int ret = 0;
 	unsigned long flags;
 
+	ret = add_cpu_dev_symlink(policy, dev);
+	if (ret)
+		return ret;
+
 	if (has_target()) {
 		ret = __cpufreq_governor(policy, CPUFREQ_GOV_STOP);
 		if (ret) {
 			pr_err("%s: Failed to stop governor for CPU%u, policy CPU%u\n",
 			       __func__, cpu, policy->cpu);
+			remove_cpu_dev_symlink(dev);
 			return ret;
 		}
 	}
@@ -885,23 +908,9 @@ static int cpufreq_add_policy_cpu(struct cpufreq_policy *policy,
 		}
 	}
 
-	return sysfs_create_link(&dev->kobj, &policy->kobj, "cpufreq");
+	return 0;
 }
 #endif
-
-static struct cpufreq_policy *cpufreq_policy_restore(unsigned int cpu)
-{
-	struct cpufreq_policy *policy;
-	unsigned long flags;
-
-	read_lock_irqsave(&cpufreq_driver_lock, flags);
-
-	policy = per_cpu(cpufreq_cpu_data_fallback, cpu);
-
-	read_unlock_irqrestore(&cpufreq_driver_lock, flags);
-
-	return policy;
-}
 
 static struct cpufreq_policy *cpufreq_policy_alloc(void)
 {
@@ -978,8 +987,7 @@ static void update_policy_cpu(struct cpufreq_policy *policy, unsigned int cpu)
 			CPUFREQ_UPDATE_POLICY_CPU, policy);
 }
 
-static int __cpufreq_add_dev(struct device *dev, struct subsys_interface *sif,
-			     bool frozen)
+static int cpufreq_add_dev(struct device *dev, struct subsys_interface *sif)
 {
 	unsigned int j, cpu = dev->id;
 	int ret = -ENOMEM;
@@ -1022,26 +1030,12 @@ static int __cpufreq_add_dev(struct device *dev, struct subsys_interface *sif,
 	read_unlock_irqrestore(&cpufreq_driver_lock, flags);
 #endif
 
-	if (frozen)
-		/* Restore the saved policy when doing light-weight init */
-		policy = cpufreq_policy_restore(cpu);
-	else
-		policy = cpufreq_policy_alloc();
+	policy = cpufreq_policy_alloc();
 
 	if (!policy)
 		goto nomem_out;
 
-
-	/*
-	 * In the resume path, since we restore a saved policy, the assignment
-	 * to policy->cpu is like an update of the existing policy, rather than
-	 * the creation of a brand new one. So we need to perform this update
-	 * by invoking update_policy_cpu().
-	 */
-	if (frozen && cpu != policy->cpu)
-		update_policy_cpu(policy, cpu);
-	else
-		policy->cpu = cpu;
+	policy->cpu = cpu;
 
 	policy->governor = CPUFREQ_DEFAULT_GOVERNOR;
 	cpumask_copy(policy->cpus, cpumask_of(cpu));
@@ -1063,7 +1057,7 @@ static int __cpufreq_add_dev(struct device *dev, struct subsys_interface *sif,
 		if (!policy->cur) {
 			pr_err("%s: ->get() failed\n", __func__);
 			ret = -EIO;
-			goto err_get_freq;
+			goto err_exit_driver;
 		}
 	}
 
@@ -1101,13 +1095,11 @@ static int __cpufreq_add_dev(struct device *dev, struct subsys_interface *sif,
 		 policy->min, policy->max);
 #endif
 
-	if (!frozen) {
-		ret = cpufreq_add_dev_interface(policy);
-		if (ret)
-			goto err_out_unregister;
-		blocking_notifier_call_chain(&cpufreq_policy_notifier_list,
-				CPUFREQ_CREATE_POLICY, policy);
-	}
+	ret = cpufreq_add_dev_interface(policy);
+	if (ret)
+		goto err_exit_driver;
+	blocking_notifier_call_chain(&cpufreq_policy_notifier_list,
+				     CPUFREQ_CREATE_POLICY, policy);
 
 	write_lock_irqsave(&cpufreq_driver_lock, flags);
 	list_add(&policy->policy_list, &cpufreq_policy_list);
@@ -1127,38 +1119,16 @@ static int __cpufreq_add_dev(struct device *dev, struct subsys_interface *sif,
 
 	return 0;
 
-err_out_unregister:
-	write_lock_irqsave(&cpufreq_driver_lock, flags);
-	for_each_cpu(j, policy->cpus)
-		per_cpu(cpufreq_cpu_data, j) = NULL;
-	write_unlock_irqrestore(&cpufreq_driver_lock, flags);
-
-err_get_freq:
+err_exit_driver:
 	if (cpufreq_driver->exit)
 		cpufreq_driver->exit(policy);
 err_set_policy_cpu:
-	if (frozen)
-		cpufreq_policy_put_kobj(policy);
 	cpufreq_policy_free(policy);
 
 nomem_out:
 	up_read(&cpufreq_rwsem);
 
 	return ret;
-}
-
-/**
- * cpufreq_add_dev - add a CPU device
- *
- * Adds the cpufreq interface for a CPU device.
- *
- * The Oracle says: try running cpufreq registration/unregistration concurrently
- * with with cpu hotplugging and all hell will break loose. Tried to clean this
- * mess up, but more thorough testing is needed. - Mathieu
- */
-static int cpufreq_add_dev(struct device *dev, struct subsys_interface *sif)
-{
-	return __cpufreq_add_dev(dev, sif, false);
 }
 
 #ifdef CONFIG_HOTPLUG_CPU
@@ -1182,9 +1152,7 @@ static void update_related_cpus(struct cpufreq_policy *policy)
 }
 #endif
 
-static int __cpufreq_remove_dev_prepare(struct device *dev,
-					struct subsys_interface *sif,
-					bool frozen)
+static int __cpufreq_remove_dev_prepare(struct device *dev)
 {
 	unsigned int cpu = dev->id, cpus;
 	int ret;
@@ -1193,15 +1161,11 @@ static int __cpufreq_remove_dev_prepare(struct device *dev,
 
 	pr_debug("%s: unregistering CPU %u\n", __func__, cpu);
 
-	write_lock_irqsave(&cpufreq_driver_lock, flags);
+	read_lock_irqsave(&cpufreq_driver_lock, flags);
 
 	policy = per_cpu(cpufreq_cpu_data, cpu);
 
-	/* Save the policy somewhere when doing a light-weight tear-down */
-	if (frozen)
-		per_cpu(cpufreq_cpu_data_fallback, cpu) = policy;
-
-	write_unlock_irqrestore(&cpufreq_driver_lock, flags);
+	read_unlock_irqrestore(&cpufreq_driver_lock, flags);
 
 	if (!policy) {
 		pr_debug("%s: No cpu_data found\n", __func__);
@@ -1224,16 +1188,14 @@ static int __cpufreq_remove_dev_prepare(struct device *dev,
 	if (cpus == 1)
 		update_related_cpus(policy);
 
+	/* The kobject stays put; only the live CPU managing this policy changes. */
 	if (cpu == policy->cpu && cpus > 1)
 		update_policy_cpu(policy, cpumask_any_but(policy->cpus, cpu));
-	sysfs_remove_link(&dev->kobj, "cpufreq");
 
 	return 0;
 }
 
-static int __cpufreq_remove_dev_finish(struct device *dev,
-				       struct subsys_interface *sif,
-				       bool frozen)
+static int __cpufreq_remove_dev_finish(struct device *dev)
 {
 	unsigned int cpu = dev->id, cpus;
 	int ret;
@@ -1249,6 +1211,9 @@ static int __cpufreq_remove_dev_finish(struct device *dev,
 		pr_debug("%s: No cpu_data found\n", __func__);
 		return -EINVAL;
 	}
+
+	/* Wait for CPU_POST_DEAD: CPU_DOWN_FAILED must retain the link. */
+	remove_cpu_dev_symlink(dev);
 
 	down_write(&policy->rwsem);
 	cpus = cpumask_weight(policy->cpus);
@@ -1269,14 +1234,8 @@ static int __cpufreq_remove_dev_finish(struct device *dev,
 			}
 		}
 
-		if (!frozen)
-			cpufreq_policy_put_kobj(policy);
+		cpufreq_policy_put_kobj(policy);
 
-		/*
-		 * Perform the ->exit() even during light-weight tear-down,
-		 * since this is a core component, and is essential for the
-		 * subsequent light-weight ->init() to succeed.
-		 */
 		if (cpufreq_driver->exit)
 			cpufreq_driver->exit(policy);
 
@@ -1285,8 +1244,7 @@ static int __cpufreq_remove_dev_finish(struct device *dev,
 		list_del(&policy->policy_list);
 		write_unlock_irqrestore(&cpufreq_driver_lock, flags);
 
-		if (!frozen)
-			cpufreq_policy_free(policy);
+		cpufreq_policy_free(policy);
 	} else {
 		if (has_target()) {
 			if ((ret = __cpufreq_governor(policy, CPUFREQ_GOV_START)) ||
@@ -1314,10 +1272,10 @@ static int cpufreq_remove_dev(struct device *dev, struct subsys_interface *sif)
 	if (cpu_is_offline(cpu))
 		return 0;
 
-	ret = __cpufreq_remove_dev_prepare(dev, sif, false);
+	ret = __cpufreq_remove_dev_prepare(dev);
 
 	if (!ret)
-		ret = __cpufreq_remove_dev_finish(dev, sif, false);
+		ret = __cpufreq_remove_dev_finish(dev);
 
 	return ret;
 }
@@ -2093,27 +2051,33 @@ static int cpufreq_cpu_callback(struct notifier_block *nfb,
 {
 	unsigned int cpu = (unsigned long)hcpu;
 	struct device *dev;
-	bool frozen = false;
+	struct cpufreq_policy *policy;
 
 	dev = get_cpu_device(cpu);
 	if (dev) {
 
 		switch (action & ~CPU_TASKS_FROZEN) {
 		case CPU_ONLINE:
-			__cpufreq_add_dev(dev, NULL, frozen);
+			cpufreq_add_dev(dev, NULL);
 			cpufreq_update_policy(cpu);
 			break;
 
 		case CPU_DOWN_PREPARE:
-			__cpufreq_remove_dev_prepare(dev, NULL, frozen);
+			__cpufreq_remove_dev_prepare(dev);
 			break;
 
 		case CPU_POST_DEAD:
-			__cpufreq_remove_dev_finish(dev, NULL, frozen);
+			__cpufreq_remove_dev_finish(dev);
 			break;
 
 		case CPU_DOWN_FAILED:
-			__cpufreq_add_dev(dev, NULL, frozen);
+			policy = cpufreq_cpu_get(cpu);
+			if (policy) {
+				if (has_target() && !policy->governor_enabled &&
+				    !__cpufreq_governor(policy, CPUFREQ_GOV_START))
+					__cpufreq_governor(policy, CPUFREQ_GOV_LIMITS);
+				cpufreq_cpu_put(policy);
+			}
 			break;
 		}
 	}
