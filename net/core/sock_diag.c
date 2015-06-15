@@ -311,7 +311,6 @@ static int __net_init diag_net_init(struct net *net)
 		.groups	= SKNLGRP_MAX,
 		.input	= sock_diag_rcv,
 		.bind	= sock_diag_bind,
-		.flags	= NL_CFG_F_NONROOT_RECV,
 	};
 
 	net->diag_nlsk = netlink_kernel_create(net, NETLINK_SOCK_DIAG, &cfg);
@@ -331,9 +330,15 @@ static struct pernet_operations diag_net_ops = {
 
 static int __init sock_diag_init(void)
 {
+	int ret;
+
 	broadcast_wq = alloc_workqueue("sock_diag_events", 0, 0);
-	BUG_ON(!broadcast_wq);
-	return register_pernet_subsys(&diag_net_ops);
+	if (!broadcast_wq)
+		return -ENOMEM;
+	ret = register_pernet_subsys(&diag_net_ops);
+	if (ret)
+		destroy_workqueue(broadcast_wq);
+	return ret;
 }
 
 static void __exit sock_diag_exit(void)

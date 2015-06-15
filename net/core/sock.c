@@ -132,6 +132,7 @@
 #include <net/netprio_cgroup.h>
 
 #include <linux/filter.h>
+#include <linux/sock_diag.h>
 
 #include <trace/events/sock.h>
 
