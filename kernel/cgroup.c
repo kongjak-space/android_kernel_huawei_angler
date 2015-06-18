@@ -2225,12 +2225,37 @@ static int cgroup_attach_task(struct cgroup *dst_cgrp,
 	return ret;
 }
 
+static int cgroup_dfl_attach_permission(struct cgroup *dst,
+				       struct task_struct *task,
+				       struct kernfs_open_file *of)
+{
+	struct path *path = &of->file->f_path;
+	struct cgroup *src;
+	struct inode *inode;
+	int ret;
+
+	down_read(&css_set_rwsem);
+	src = task_cgroup_from_root(task, &cgrp_dfl_root);
+	up_read(&css_set_rwsem);
+
+	while (!cgroup_is_descendant(dst, src))
+		src = src->parent;
+
+	inode = kernfs_get_inode(path->dentry->d_sb, src->procs_kn);
+	if (!inode)
+		return -ENOMEM;
+	ret = inode_permission2(path->mnt, inode, MAY_WRITE);
+	iput(inode);
+	return ret;
+}
+
 /*
  * Find the task_struct of the task to attach by vpid and pass it along to the
  * function to attach either it or all tasks in its threadgroup. Will lock
  * cgroup_mutex and threadgroup.
  */
-static int attach_task_by_pid(struct cgroup *cgrp, u64 pid, bool threadgroup)
+static int attach_task_by_pid(struct cgroup *cgrp, u64 pid, bool threadgroup,
+			      struct kernfs_open_file *of)
 {
 	struct task_struct *tsk;
 	const struct cred *cred = current_cred(), *tcred;
@@ -2260,7 +2285,7 @@ retry_find_task:
 			 * if the default permission check fails, give each
 			 * cgroup a chance to extend the permission check
 			 */
-			ret = cgroup_allow_attach(cgrp, tsk);
+			ret = of ? -EACCES : cgroup_allow_attach(cgrp, tsk);
 			if (ret) {
 				rcu_read_unlock();
 				goto out_unlock_cgroup;
@@ -2302,7 +2327,9 @@ retry_find_task:
 		}
 	}
 
-	ret = cgroup_attach_task(cgrp, tsk, threadgroup);
+	ret = of ? cgroup_dfl_attach_permission(cgrp, tsk, of) : 0;
+	if (!ret)
+		ret = cgroup_attach_task(cgrp, tsk, threadgroup);
 
 	threadgroup_unlock(tsk);
 
@@ -2346,13 +2373,13 @@ EXPORT_SYMBOL_GPL(cgroup_attach_task_all);
 static int cgroup_tasks_write(struct cgroup_subsys_state *css,
 			      struct cftype *cft, u64 pid)
 {
-	return attach_task_by_pid(css->cgroup, pid, false);
+	return attach_task_by_pid(css->cgroup, pid, false, NULL);
 }
 
 static int cgroup_procs_write(struct cgroup_subsys_state *css,
 			      struct cftype *cft, u64 tgid)
 {
-	return attach_task_by_pid(css->cgroup, tgid, true);
+	return attach_task_by_pid(css->cgroup, tgid, true, NULL);
 }
 
 static ssize_t cgroup_dfl_procs_write(struct kernfs_open_file *of, char *buf,
@@ -2365,7 +2392,7 @@ static ssize_t cgroup_dfl_procs_write(struct kernfs_open_file *of, char *buf,
 	if (!ret && pid > INT_MAX)
 		ret = -EINVAL;
 	if (!ret)
-		ret = attach_task_by_pid(of_css(of)->cgroup, pid, true);
+		ret = attach_task_by_pid(of_css(of)->cgroup, pid, true, of);
 	return ret ?: nbytes;
 }
 
@@ -2904,6 +2931,8 @@ static int cgroup_add_file(struct cgroup *cgrp, struct cftype *cft)
 
 	if (cft->seq_show == cgroup_subtree_control_show)
 		cgrp->control_kn = kn;
+	else if (cft->write == cgroup_dfl_procs_write)
+		cgrp->procs_kn = kn;
 	else if (cft->seq_show == cgroup_events_show)
 		cgrp->events_kn = kn;
 	return 0;

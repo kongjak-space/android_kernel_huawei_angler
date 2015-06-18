@@ -174,6 +174,7 @@ struct cgroup {
 	struct cgroup *parent;		/* my parent */
 	struct kernfs_node *kn;		/* cgroup kernfs entry */
 	struct kernfs_node *control_kn;	/* kn for "cgroup.subtree_control" */
+	struct kernfs_node *procs_kn;	/* kn for "cgroup.procs" on v2 */
 	struct kernfs_node *events_kn;	/* kn for "cgroup.events" */
 
 	/*
