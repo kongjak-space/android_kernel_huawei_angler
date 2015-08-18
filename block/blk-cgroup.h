@@ -91,6 +91,10 @@ struct blkg_policy_data {
 
 /* association between a blk cgroup and a request queue */
 struct blkcg_gq {
+	/* Unified-hierarchy bio counters, protected by q->queue_lock. */
+	u64				stat_bytes[2];
+	u64				stat_ios[2];
+
 	/* Pointer to the associated request_queue */
 	struct request_queue		*q;
 	struct list_head		q_node;
@@ -136,6 +140,14 @@ struct blkcg_policy {
 };
 
 extern struct blkcg blkcg_root;
+
+void __blkcg_account_bio(struct request_queue *q, struct bio *bio);
+
+static inline void blkcg_account_bio(struct request_queue *q, struct bio *bio)
+{
+	if (READ_ONCE(io_cgrp_subsys.root) == &cgrp_dfl_root)
+		__blkcg_account_bio(q, bio);
+}
 
 struct blkcg_gq *__blkg_lookup(struct blkcg *blkcg,
 			      struct request_queue *q, bool update_hint);
@@ -537,6 +549,10 @@ static inline void blkg_rwstat_merge(struct blkg_rwstat *to,
 }
 
 #else	/* CONFIG_BLK_CGROUP */
+
+static inline void blkcg_account_bio(struct request_queue *q, struct bio *bio)
+{
+}
 
 struct cgroup;
 struct blkcg;

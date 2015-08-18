@@ -308,6 +308,30 @@ struct blkcg_gq *blkg_lookup_create(struct blkcg *blkcg,
 }
 EXPORT_SYMBOL_GPL(blkg_lookup_create);
 
+void __blkcg_account_bio(struct request_queue *q, struct bio *bio)
+{
+	struct blkcg_gq *blkg;
+	struct blkcg *blkcg;
+	bool rw = bio_data_dir(bio);
+
+	rcu_read_lock();
+	blkcg = bio_blkcg(bio);
+	if (blkcg == &blkcg_root)
+		goto out;
+
+	spin_lock_irq(q->queue_lock);
+	if (q->root_blkg) {
+		blkg = blkg_lookup_create(blkcg, q);
+		if (!IS_ERR(blkg)) {
+			blkg->stat_bytes[rw] += bio->bi_size;
+			blkg->stat_ios[rw]++;
+		}
+	}
+	spin_unlock_irq(q->queue_lock);
+out:
+	rcu_read_unlock();
+}
+
 static void blkg_destroy(struct blkcg_gq *blkg)
 {
 	struct blkcg *blkcg = blkg->blkcg;
@@ -325,6 +349,15 @@ static void blkg_destroy(struct blkcg_gq *blkg)
 
 		if (blkg->pd[i] && pol->pd_offline_fn)
 			pol->pd_offline_fn(blkg);
+	}
+	if (blkg->parent) {
+		struct blkcg_gq *parent = blkg->parent;
+		int rw;
+
+		for (rw = READ; rw <= WRITE; rw++) {
+			parent->stat_bytes[rw] += blkg->stat_bytes[rw];
+			parent->stat_ios[rw] += blkg->stat_ios[rw];
+		}
 	}
 	blkg->online = false;
 

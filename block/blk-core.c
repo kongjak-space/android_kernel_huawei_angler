@@ -1841,6 +1841,8 @@ generic_make_request_checks(struct bio *bio)
 	if (blk_throtl_bio(q, bio))
 		return false;	/* throttled, will be resubmitted later */
 
+	blkcg_account_bio(q, bio);
+
 	trace_block_bio_queue(q, bio);
 	return true;
 
