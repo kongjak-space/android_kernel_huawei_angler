@@ -1413,7 +1413,7 @@ static int tg_set_conf_uint(struct cgroup_subsys_state *css, struct cftype *cft,
 	return tg_set_conf(css, cft, buf, false);
 }
 
-static struct cftype throtl_files[] = {
+static struct cftype throtl_legacy_files[] = {
 	{
 		.name = "throttle.read_bps_device",
 		.private = offsetof(struct throtl_grp, bps[READ]),
@@ -1460,7 +1460,7 @@ static void throtl_shutdown_wq(struct request_queue *q)
 
 static struct blkcg_policy blkcg_policy_throtl = {
 	.pd_size		= sizeof(struct throtl_grp),
-	.cftypes		= throtl_files,
+	.legacy_cftypes		= throtl_legacy_files,
 
 	.pd_init_fn		= throtl_pd_init,
 	.pd_online_fn		= throtl_pd_online,

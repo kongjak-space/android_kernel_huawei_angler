@@ -125,7 +125,7 @@ struct blkcg_policy {
 	/* policy specific private data size */
 	size_t				pd_size;
 	/* cgroup files for the policy */
-	struct cftype			*cftypes;
+	struct cftype			*legacy_cftypes;
 
 	/* operations */
 	blkcg_pol_init_pd_fn		*pd_init_fn;
