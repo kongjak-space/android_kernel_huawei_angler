@@ -397,29 +397,10 @@ static void throtl_pd_init(struct blkcg_gq *blkg)
 {
 	struct throtl_grp *tg = blkg_to_tg(blkg);
 	struct throtl_data *td = blkg->q->td;
-	struct throtl_service_queue *parent_sq;
 	unsigned long flags;
 	int rw;
 
-	/*
-	 * If sane_hierarchy is enabled, we switch to properly hierarchical
-	 * behavior where limits on a given throtl_grp are applied to the
-	 * whole subtree rather than just the group itself.  e.g. If 16M
-	 * read_bps limit is set on the root group, the whole system can't
-	 * exceed 16M for the device.
-	 *
-	 * If sane_hierarchy is not enabled, the broken flat hierarchy
-	 * behavior is retained where all throtl_grps are treated as if
-	 * they're all separate root groups right below throtl_data.
-	 * Limits of a group don't interact with limits of other groups
-	 * regardless of the position of the group in the hierarchy.
-	 */
-	parent_sq = &td->service_queue;
-
-	if (cgroup_sane_behavior(blkg->blkcg->css.cgroup) && blkg->parent)
-		parent_sq = &blkg_to_tg(blkg->parent)->service_queue;
-
-	throtl_service_queue_init(&tg->service_queue, parent_sq);
+	throtl_service_queue_init(&tg->service_queue, &td->service_queue);
 
 	for (rw = READ; rw <= WRITE; rw++) {
 		throtl_qnode_init(&tg->qnode_on_self[rw], tg);
@@ -462,11 +443,15 @@ static void tg_update_has_rules(struct throtl_grp *tg)
 
 static void throtl_pd_online(struct blkcg_gq *blkg)
 {
-	/*
-	 * We don't want new groups to escape the limits of its ancestors.
-	 * Update has_rules[] after a new group is brought online.
-	 */
-	tg_update_has_rules(blkg_to_tg(blkg));
+	struct throtl_grp *tg = blkg_to_tg(blkg);
+
+	/* Angler links blkg->parent after pd_init(), before pd_online(). */
+	if (cgroup_on_dfl(blkg->blkcg->css.cgroup) && blkg->parent)
+		tg->service_queue.parent_sq =
+			&blkg_to_tg(blkg->parent)->service_queue;
+
+	/* New unified groups must not escape existing ancestor limits. */
+	tg_update_has_rules(tg);
 }
 
 static void throtl_pd_exit(struct blkcg_gq *blkg)
@@ -1339,31 +1324,11 @@ static int tg_print_conf_uint(struct seq_file *sf, void *v)
 	return 0;
 }
 
-static int tg_set_conf(struct cgroup_subsys_state *css, struct cftype *cft,
-		       const char *buf, bool is_u64)
+static void tg_conf_updated(struct throtl_grp *tg)
 {
-	struct blkcg *blkcg = css_to_blkcg(css);
-	struct blkg_conf_ctx ctx;
-	struct throtl_grp *tg;
-	struct throtl_service_queue *sq;
+	struct throtl_service_queue *sq = &tg->service_queue;
+	struct cgroup_subsys_state *pos_css;
 	struct blkcg_gq *blkg;
-	struct cgroup *pos_cgrp;
-	int ret;
-
-	ret = blkg_conf_prep(blkcg, &blkcg_policy_throtl, buf, &ctx);
-	if (ret)
-		return ret;
-
-	tg = blkg_to_tg(ctx.blkg);
-	sq = &tg->service_queue;
-
-	if (!ctx.v)
-		ctx.v = -1;
-
-	if (is_u64)
-		*(u64 *)((void *)tg + cft->private) = ctx.v;
-	else
-		*(unsigned int *)((void *)tg + cft->private) = ctx.v;
 
 	throtl_log(&tg->service_queue,
 		   "limit change rbps=%llu wbps=%llu riops=%u wiops=%u",
@@ -1377,8 +1342,7 @@ static int tg_set_conf(struct cgroup_subsys_state *css, struct cftype *cft,
 	 * restrictions in the whole hierarchy and allows them to bypass
 	 * blk-throttle.
 	 */
-	tg_update_has_rules(tg);
-	blkg_for_each_descendant_pre(blkg, pos_cgrp, ctx.blkg)
+	blkg_for_each_descendant_pre(blkg, pos_css, tg_to_blkg(tg))
 		tg_update_has_rules(blkg_to_tg(blkg));
 
 	/*
@@ -1396,7 +1360,30 @@ static int tg_set_conf(struct cgroup_subsys_state *css, struct cftype *cft,
 		tg_update_disptime(tg);
 		throtl_schedule_next_dispatch(sq->parent_sq, true);
 	}
+}
 
+static int tg_set_conf(struct cgroup_subsys_state *css, struct cftype *cft,
+		       const char *buf, bool is_u64)
+{
+	struct blkcg *blkcg = css_to_blkcg(css);
+	struct blkg_conf_ctx ctx;
+	struct throtl_grp *tg;
+	int ret;
+
+	ret = blkg_conf_prep(blkcg, &blkcg_policy_throtl, buf, &ctx);
+	if (ret)
+		return ret;
+
+	tg = blkg_to_tg(ctx.blkg);
+	if (!ctx.v)
+		ctx.v = -1;
+
+	if (is_u64)
+		*(u64 *)((void *)tg + cft->private) = ctx.v;
+	else
+		*(unsigned int *)((void *)tg + cft->private) = ctx.v;
+
+	tg_conf_updated(tg);
 	blkg_conf_finish(&ctx);
 	return 0;
 }
@@ -1617,7 +1604,7 @@ void blk_throtl_drain(struct request_queue *q)
 {
 	struct throtl_data *td = q->td;
 	struct blkcg_gq *blkg;
-	struct cgroup *pos_cgrp;
+	struct cgroup_subsys_state *pos_css;
 	struct bio *bio;
 	int rw;
 
@@ -1630,10 +1617,8 @@ void blk_throtl_drain(struct request_queue *q)
 	 * better to walk service_queue tree directly but blkg walk is
 	 * easier.
 	 */
-	blkg_for_each_descendant_post(blkg, pos_cgrp, td->queue->root_blkg)
+	blkg_for_each_descendant_post(blkg, pos_css, q->root_blkg)
 		tg_drain_bios(&blkg_to_tg(blkg)->service_queue);
-
-	tg_drain_bios(&td_root_tg(td)->service_queue);
 
 	/* finally, transfer bios from top-level tg's into the td */
 	tg_drain_bios(&td->service_queue);
