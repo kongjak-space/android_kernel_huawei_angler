@@ -19,6 +19,7 @@
 #include <linux/genhd.h>
 #include <linux/delay.h>
 #include <linux/atomic.h>
+#include <linux/ctype.h>
 #include "blk-cgroup.h"
 #include "blk.h"
 
@@ -688,30 +689,14 @@ struct blkg_rwstat blkg_rwstat_recursive_sum(struct blkg_policy_data *pd,
 }
 EXPORT_SYMBOL_GPL(blkg_rwstat_recursive_sum);
 
-/**
- * blkg_conf_prep - parse and prepare for per-blkg config update
- * @blkcg: target block cgroup
- * @pol: target policy
- * @input: input string
- * @ctx: blkg_conf_ctx to be filled
- *
- * Parse per-blkg config update from @input and initialize @ctx with the
- * result.  @ctx->blkg points to the blkg to be updated and @ctx->v the new
- * value.  This function returns with RCU read lock and queue lock held and
- * must be paired with blkg_conf_finish().
- */
-int blkg_conf_prep(struct blkcg *blkcg, const struct blkcg_policy *pol,
-		   const char *input, struct blkg_conf_ctx *ctx)
+static int blkg_conf_open(struct blkcg *blkcg, const struct blkcg_policy *pol,
+			  unsigned int major, unsigned int minor,
+			  struct blkg_conf_ctx *ctx)
 	__acquires(rcu) __acquires(disk->queue->queue_lock)
 {
 	struct gendisk *disk;
 	struct blkcg_gq *blkg;
-	unsigned int major, minor;
-	unsigned long long v;
 	int part, ret;
-
-	if (sscanf(input, "%u:%u %llu", &major, &minor, &v) != 3)
-		return -EINVAL;
 
 	disk = get_gendisk(MKDEV(major, minor), &part);
 	if (!disk)
@@ -749,10 +734,38 @@ int blkg_conf_prep(struct blkcg *blkcg, const struct blkcg_policy *pol,
 
 	ctx->disk = disk;
 	ctx->blkg = blkg;
-	ctx->v = v;
 	return 0;
 }
+
+/* Keep the legacy numeric parser and error handling unchanged. */
+int blkg_conf_prep(struct blkcg *blkcg, const struct blkcg_policy *pol,
+		   const char *input, struct blkg_conf_ctx *ctx)
+{
+	unsigned int major, minor;
+
+	if (sscanf(input, "%u:%u %llu", &major, &minor, &ctx->v) != 3)
+		return -EINVAL;
+
+	return blkg_conf_open(blkcg, pol, major, minor, ctx);
+}
 EXPORT_SYMBOL_GPL(blkg_conf_prep);
+
+/* Leave the keyed body to the default hierarchy's caller. */
+int blkg_conf_prep_body(struct blkcg *blkcg, const struct blkcg_policy *pol,
+			char *input, struct blkg_conf_ctx *ctx)
+{
+	unsigned int major, minor;
+	int key_len;
+	char *body;
+
+	if (sscanf(input, "%u:%u%n", &major, &minor, &key_len) != 2)
+		return -EINVAL;
+	body = input + key_len;
+	if (!isspace(*body))
+		return -EINVAL;
+	ctx->body = skip_spaces(body);
+	return blkg_conf_open(blkcg, pol, major, minor, ctx);
+}
 
 /**
  * blkg_conf_finish - finish up per-blkg config update

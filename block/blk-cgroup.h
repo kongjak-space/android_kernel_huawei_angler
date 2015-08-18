@@ -171,11 +171,16 @@ struct blkg_rwstat blkg_rwstat_recursive_sum(struct blkg_policy_data *pd,
 struct blkg_conf_ctx {
 	struct gendisk			*disk;
 	struct blkcg_gq			*blkg;
-	u64				v;
+	union {
+		u64			v;
+		char			*body;
+	};
 };
 
 int blkg_conf_prep(struct blkcg *blkcg, const struct blkcg_policy *pol,
 		   const char *input, struct blkg_conf_ctx *ctx);
+int blkg_conf_prep_body(struct blkcg *blkcg, const struct blkcg_policy *pol,
+			char *input, struct blkg_conf_ctx *ctx);
 void blkg_conf_finish(struct blkg_conf_ctx *ctx);
 
 
