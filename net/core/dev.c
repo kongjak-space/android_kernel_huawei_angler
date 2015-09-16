@@ -3366,6 +3366,18 @@ static inline struct sk_buff *handle_ing(struct sk_buff *skb,
 	case TC_ACT_STOLEN:
 		kfree_skb(skb);
 		return NULL;
+#ifdef CONFIG_BPF_SYSCALL
+	case TC_ACT_REDIRECT:
+		if (unlikely(skb->mac_len > skb_headroom(skb))) {
+			kfree_skb(skb);
+			return NULL;
+		}
+		__skb_push(skb, skb->mac_len);
+		skb_do_redirect(skb);
+		return NULL;
+#endif
+	default:
+		break;
 	}
 
 out:

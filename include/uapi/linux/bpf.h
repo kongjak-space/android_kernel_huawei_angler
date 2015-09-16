@@ -162,6 +162,7 @@ enum bpf_func_id {
 	BPF_FUNC_map_lookup_elem, /* void *map_lookup_elem(&map, &key) */
 	BPF_FUNC_map_update_elem, /* int map_update_elem(&map, &key, &value, flags) */
 	BPF_FUNC_map_delete_elem, /* int map_delete_elem(&map, &key) */
+	BPF_FUNC_redirect = 23,
 	BPF_FUNC_skb_load_bytes = 26,
 	BPF_FUNC_get_socket_cookie = 46,
 	BPF_FUNC_get_socket_uid = 47,

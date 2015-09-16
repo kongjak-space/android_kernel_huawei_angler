@@ -78,6 +78,7 @@ static int cls_bpf_classify(struct sk_buff *skb, const struct tcf_proto *tp,
 			case TC_ACT_SHOT:
 			case TC_ACT_STOLEN:
 			case TC_ACT_QUEUED:
+			case TC_ACT_REDIRECT:
 				*res = prog->res;
 				return filter_res;
 			default:
