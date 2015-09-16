@@ -39,12 +39,14 @@ struct cls_bpf_prog {
 	struct list_head link;
 	u32 handle;
 	u16 bpf_len;
+	bool direct_action;
 };
 
 static const struct nla_policy bpf_policy[TCA_BPF_MAX + 1] = {
 	[TCA_BPF_CLASSID]	= { .type = NLA_U32 },
 	[TCA_BPF_FD]		= { .type = NLA_U32 },
 	[TCA_BPF_NAME]		= { .type = NLA_NUL_STRING, .len = 256 },
+	[TCA_BPF_FLAGS]		= { .type = NLA_U32 },
 	[TCA_BPF_OPS_LEN]	= { .type = NLA_U16 },
 	[TCA_BPF_OPS]		= { .type = NLA_BINARY,
 				    .len = sizeof(struct sock_filter) * BPF_MAXINSNS },
@@ -68,6 +70,20 @@ static int cls_bpf_classify(struct sk_buff *skb, const struct tcf_proto *tp,
 		rcu_read_lock();
 		filter_res = BPF_PROG_RUN(prog->filter, skb);
 		rcu_read_unlock();
+
+		if (prog->direct_action) {
+			switch (filter_res) {
+			case TC_ACT_OK:
+			case TC_ACT_RECLASSIFY:
+			case TC_ACT_SHOT:
+			case TC_ACT_STOLEN:
+			case TC_ACT_QUEUED:
+				*res = prog->res;
+				return filter_res;
+			default:
+				continue;
+			}
+		}
 
 		if (filter_res == 0)
 			continue;
@@ -176,11 +192,15 @@ static int cls_bpf_configure(struct net *net, struct tcf_proto *tp,
 {
 	bool classic = tb[TCA_BPF_OPS_LEN] && tb[TCA_BPF_OPS];
 	bool extended = tb[TCA_BPF_FD] != NULL;
+	u32 flags = tb[TCA_BPF_FLAGS] ? nla_get_u32(tb[TCA_BPF_FLAGS]) : 0;
 	int ret;
 
 	if (classic == extended ||
 	    (!!tb[TCA_BPF_OPS_LEN] != !!tb[TCA_BPF_OPS]) ||
-	    (tb[TCA_BPF_NAME] && !extended) || !tb[TCA_BPF_CLASSID])
+	    (tb[TCA_BPF_NAME] && !extended) ||
+	    (flags & ~TCA_BPF_FLAG_ACT_DIRECT) ||
+	    (flags && (tb[TCA_BPF_ACT] || tb[TCA_BPF_POLICE])) ||
+	    !tb[TCA_BPF_CLASSID])
 		return -EINVAL;
 
 	ret = tcf_exts_validate(net, tp, tb, est, &prog->exts, &bpf_ext_map);
@@ -229,6 +249,7 @@ static int cls_bpf_configure(struct net *net, struct tcf_proto *tp,
 		}
 	}
 
+	prog->direct_action = flags & TCA_BPF_FLAG_ACT_DIRECT;
 	prog->res.classid = nla_get_u32(tb[TCA_BPF_CLASSID]);
 	tcf_bind_filter(tp, &prog->res, base);
 
