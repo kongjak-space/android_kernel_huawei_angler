@@ -437,6 +437,10 @@ enum {
 	CFTYPE_ONLY_ON_DFL	= (1 << 4),	/* only on default hierarchy */
 };
 
+struct cgroup_file {
+	struct kernfs_node *kn;		/* private to cgroup core */
+};
+
 #define MAX_CFTYPE_NAME		64
 
 struct cftype {
@@ -462,6 +466,9 @@ struct cftype {
 
 	/* CFTYPE_* flags */
 	unsigned int flags;
+
+	/* Offset of a cgroup_file embedded in the owning CSS, or zero. */
+	unsigned int file_offset;
 
 	/*
 	 * Fields used for internal bookkeeping.  Initialized automatically
@@ -619,6 +626,7 @@ char *task_cgroup_path(struct task_struct *task, char *buf, size_t buflen);
 int cgroup_add_dfl_cftypes(struct cgroup_subsys *ss, struct cftype *cfts);
 int cgroup_add_legacy_cftypes(struct cgroup_subsys *ss, struct cftype *cfts);
 int cgroup_rm_cftypes(struct cftype *cfts);
+void cgroup_file_notify(struct cgroup_file *cfile);
 
 bool cgroup_is_descendant(struct cgroup *cgrp, struct cgroup *ancestor);
 

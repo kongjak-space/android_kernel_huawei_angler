@@ -105,6 +105,9 @@ static DECLARE_RWSEM(css_set_rwsem);
  */
 static DEFINE_SPINLOCK(release_agent_path_lock);
 
+/* Serialize controller notifications with file removal and recreation. */
+static DEFINE_SPINLOCK(cgroup_file_kn_lock);
+
 #define cgroup_assert_mutexes_or_rcu_locked()				\
 	rcu_lockdep_assert(rcu_read_lock_held() ||			\
 			   lockdep_is_held(&cgroup_tree_mutex) ||	\
@@ -1151,11 +1154,20 @@ int cgroup_bpf_update(struct cgroup *cgrp, struct bpf_prog *prog,
 }
 #endif
 
-static void cgroup_rm_file(struct cgroup *cgrp, const struct cftype *cft)
+static void cgroup_rm_file(struct cgroup_subsys_state *css, struct cgroup *cgrp,
+			   const struct cftype *cft)
 {
 	char name[CGROUP_FILE_NAME_MAX];
 
 	lockdep_assert_held(&cgroup_tree_mutex);
+	if (cft->file_offset) {
+		struct cgroup_file *cfile = (void *)css + cft->file_offset;
+
+		spin_lock_irq(&cgroup_file_kn_lock);
+		if (cfile->kn && cfile->kn->parent == cgrp->kn)
+			cfile->kn = NULL;
+		spin_unlock_irq(&cgroup_file_kn_lock);
+	}
 	kernfs_remove_by_name(cgrp->kn, cgroup_file_name(cgrp, cft, name));
 }
 
@@ -3040,6 +3052,13 @@ static int cgroup_add_file(struct cgroup_subsys_state *css,
 		cgrp->procs_kn = kn;
 	else if (cft->seq_show == cgroup_events_show)
 		cgrp->events_kn = kn;
+	if (cft->file_offset) {
+		struct cgroup_file *cfile = (void *)css + cft->file_offset;
+
+		spin_lock_irq(&cgroup_file_kn_lock);
+		cfile->kn = kn;
+		spin_unlock_irq(&cgroup_file_kn_lock);
+	}
 	return 0;
 }
 
@@ -3083,7 +3102,7 @@ static int cgroup_addrm_files(struct cgroup_subsys_state *css,
 				return ret;
 			}
 		} else {
-			cgroup_rm_file(cgrp, cft);
+			cgroup_rm_file(css, cgrp, cft);
 		}
 	}
 	return 0;
@@ -3234,6 +3253,16 @@ static int cgroup_add_cftypes(struct cgroup_subsys *ss, struct cftype *cfts)
 
 	mutex_unlock(&cgroup_tree_mutex);
 	return ret;
+}
+
+void cgroup_file_notify(struct cgroup_file *cfile)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&cgroup_file_kn_lock, flags);
+	if (cfile->kn)
+		kernfs_notify(cfile->kn);
+	spin_unlock_irqrestore(&cgroup_file_kn_lock, flags);
 }
 
 /**
