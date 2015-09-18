@@ -308,6 +308,9 @@ struct mem_cgroup {
 	unsigned long low;
 	unsigned long high;
 
+	/* handle for "memory.events" */
+	struct cgroup_file events_file;
+
 	/* vmpressure notifications */
 	struct vmpressure vmpressure;
 
@@ -7389,6 +7392,7 @@ static struct cftype memory_files[] = {
 	{
 		.name = "events",
 		.flags = CFTYPE_NOT_ON_ROOT,
+		.file_offset = offsetof(struct mem_cgroup, events_file),
 		.seq_show = memory_events_show,
 	},
 	{ }	/* terminate */
@@ -7452,6 +7456,7 @@ void mem_cgroup_events(struct mem_cgroup *memcg,
 		       unsigned int nr)
 {
 	this_cpu_add(memcg->stat->events[idx], nr);
+	cgroup_file_notify(&memcg->events_file);
 }
 
 /**
