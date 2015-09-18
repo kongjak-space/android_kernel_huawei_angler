@@ -193,7 +193,8 @@ static void cgroup_destroy_css_killed(struct cgroup *cgrp);
 static int cgroup_destroy_locked(struct cgroup *cgrp);
 static int create_css(struct cgroup *cgrp, struct cgroup_subsys *ss);
 static void kill_css(struct cgroup_subsys_state *css);
-static int cgroup_addrm_files(struct cgroup *cgrp, struct cftype cfts[],
+static int cgroup_addrm_files(struct cgroup_subsys_state *css,
+			      struct cgroup *cgrp, struct cftype cfts[],
 			      bool is_add);
 static void cgroup_pidlist_destroy_all(struct cgroup *cgrp);
 
@@ -970,7 +971,6 @@ static struct cgroup *task_cgroup_from_root(struct task_struct *task,
  * update of a tasks cgroup pointer by cgroup_attach_task()
  */
 
-static int cgroup_populate_dir(struct cgroup *cgrp, unsigned long subsys_mask);
 static struct kernfs_syscall_ops cgroup_kf_syscall_ops;
 static const struct file_operations proc_cgroupstats_operations;
 
@@ -1159,24 +1159,27 @@ static void cgroup_rm_file(struct cgroup *cgrp, const struct cftype *cft)
 	kernfs_remove_by_name(cgrp->kn, cgroup_file_name(cgrp, cft, name));
 }
 
-/**
- * cgroup_clear_dir - remove subsys files in a cgroup directory
- * @cgrp: target cgroup
- * @subsys_mask: mask of the subsystem ids whose files should be removed
- */
-static void cgroup_clear_dir(struct cgroup *cgrp, unsigned long subsys_mask)
+static void css_clear_dir(struct cgroup_subsys_state *css, struct cgroup *cgrp)
 {
-	struct cgroup_subsys *ss;
-	int i;
+	struct cftype *cfts;
 
-	for_each_subsys(ss, i) {
-		struct cftype *cfts;
+	list_for_each_entry(cfts, &css->ss->cfts, node)
+		cgroup_addrm_files(css, cgrp, cfts, false);
+}
 
-		if (!test_bit(i, &subsys_mask))
-			continue;
-		list_for_each_entry(cfts, &ss->cfts, node)
-			cgroup_addrm_files(cgrp, cfts, false);
+static int css_populate_dir(struct cgroup_subsys_state *css, struct cgroup *cgrp)
+{
+	struct cftype *cfts;
+	int ret;
+
+	list_for_each_entry(cfts, &css->ss->cfts, node) {
+		ret = cgroup_addrm_files(css, cgrp, cfts, true);
+		if (ret) {
+			css_clear_dir(css, cgrp);
+			return ret;
+		}
 	}
+	return 0;
 }
 
 static int rebind_subsystems(struct cgroup_root *dst_root,
@@ -1201,11 +1204,27 @@ static int rebind_subsystems(struct cgroup_root *dst_root,
 			return -EBUSY;
 	}
 
-	ret = cgroup_populate_dir(&dst_root->cgrp, ss_mask);
-	if (ret) {
-		if (dst_root != &cgrp_dfl_root)
-			return ret;
+	for_each_subsys(ss, ssid) {
+		struct cgroup_subsys_state *css;
 
+		if (!(ss_mask & (1 << ssid)))
+			continue;
+		css = cgroup_css(&ss->root->cgrp, ss);
+		ret = css_populate_dir(css, &dst_root->cgrp);
+		if (!ret)
+			continue;
+		if (dst_root != &cgrp_dfl_root) {
+			int prev;
+
+			for_each_subsys(ss, prev) {
+				if (prev >= ssid)
+					break;
+				if (ss_mask & (1 << prev))
+					css_clear_dir(cgroup_css(&ss->root->cgrp, ss),
+						      &dst_root->cgrp);
+			}
+			return ret;
+		}
 		/*
 		 * Rebinding back to the default root is not allowed to
 		 * fail.  Using both default and non-default roots should
@@ -1226,7 +1245,8 @@ static int rebind_subsystems(struct cgroup_root *dst_root,
 	mutex_unlock(&cgroup_mutex);
 	for_each_subsys(ss, ssid)
 		if (ss_mask & (1 << ssid))
-			cgroup_clear_dir(&ss->root->cgrp, 1 << ssid);
+			css_clear_dir(cgroup_css(&ss->root->cgrp, ss),
+				      &ss->root->cgrp);
 	mutex_lock(&cgroup_mutex);
 
 	for_each_subsys(ss, ssid) {
@@ -1636,7 +1656,8 @@ static int cgroup_setup_root(struct cgroup_root *root, unsigned long ss_mask)
 	else
 		base_files = cgroup_legacy_base_files;
 
-	ret = cgroup_addrm_files(root_cgrp, base_files, true);
+	ret = cgroup_addrm_files(&root_cgrp->dummy_css, root_cgrp,
+				 base_files, true);
 	if (ret)
 		goto destroy_root;
 
@@ -2990,7 +3011,8 @@ static int cgroup_kn_set_ugid(struct kernfs_node *kn)
 	return kernfs_setattr(kn, &iattr);
 }
 
-static int cgroup_add_file(struct cgroup *cgrp, struct cftype *cft)
+static int cgroup_add_file(struct cgroup_subsys_state *css,
+			  struct cgroup *cgrp, struct cftype *cft)
 {
 	char name[CGROUP_FILE_NAME_MAX];
 	struct kernfs_node *kn;
@@ -3024,6 +3046,7 @@ static int cgroup_add_file(struct cgroup *cgrp, struct cftype *cft)
 /**
  * cgroup_addrm_files - add or remove files to a cgroup directory
  * @cgrp: the target cgroup
+ * @css: the CSS owning the files
  * @cfts: array of cftypes to be added
  * @is_add: whether to add or remove
  *
@@ -3032,7 +3055,8 @@ static int cgroup_add_file(struct cgroup *cgrp, struct cftype *cft)
  * function doesn't remove files already added.  The caller is responsible
  * for cleaning up.
  */
-static int cgroup_addrm_files(struct cgroup *cgrp, struct cftype cfts[],
+static int cgroup_addrm_files(struct cgroup_subsys_state *css,
+			      struct cgroup *cgrp, struct cftype cfts[],
 			      bool is_add)
 {
 	struct cftype *cft;
@@ -3052,7 +3076,7 @@ static int cgroup_addrm_files(struct cgroup *cgrp, struct cftype cfts[],
 			continue;
 
 		if (is_add) {
-			ret = cgroup_add_file(cgrp, cft);
+			ret = cgroup_add_file(css, cgrp, cft);
 			if (ret) {
 				pr_warn("cgroup_addrm_files: failed to add %s, err=%d\n",
 					cft->name, ret);
@@ -3082,7 +3106,7 @@ static int cgroup_apply_cftypes(struct cftype *cfts, bool is_add)
 		if (cgroup_is_dead(cgrp))
 			continue;
 
-		ret = cgroup_addrm_files(cgrp, cfts, is_add);
+		ret = cgroup_addrm_files(css, cgrp, cfts, is_add);
 		if (ret)
 			break;
 	}
@@ -4208,36 +4232,6 @@ static struct cftype cgroup_legacy_base_files[] = {
 	{ }	/* terminate */
 };
 
-/**
- * cgroup_populate_dir - create subsys files in a cgroup directory
- * @cgrp: target cgroup
- * @subsys_mask: mask of the subsystem ids whose files should be added
- *
- * On failure, no file is added.
- */
-static int cgroup_populate_dir(struct cgroup *cgrp, unsigned long subsys_mask)
-{
-	struct cgroup_subsys *ss;
-	int i, ret = 0;
-
-	/* process cftsets of each subsystem */
-	for_each_subsys(ss, i) {
-		struct cftype *cfts;
-
-		if (!test_bit(i, &subsys_mask))
-			continue;
-
-		list_for_each_entry(cfts, &ss->cfts, node) {
-			ret = cgroup_addrm_files(cgrp, cfts, true);
-			if (ret < 0)
-				goto err;
-		}
-	}
-	return 0;
-err:
-	cgroup_clear_dir(cgrp, subsys_mask);
-	return ret;
-}
 
 /*
  * css destruction is four-stage process.
@@ -4374,7 +4368,7 @@ static int create_css(struct cgroup *cgrp, struct cgroup_subsys *ss)
 
 	init_css(css, ss, cgrp);
 
-	err = cgroup_populate_dir(cgrp, 1 << ss->id);
+	err = css_populate_dir(css, cgrp);
 	if (err)
 		goto err_free_percpu_ref;
 
@@ -4397,7 +4391,7 @@ static int create_css(struct cgroup *cgrp, struct cgroup_subsys *ss)
 	return 0;
 
 err_clear_dir:
-	cgroup_clear_dir(css->cgroup, 1 << css->ss->id);
+	css_clear_dir(css, cgrp);
 err_free_percpu_ref:
 	percpu_ref_cancel_init(&css->refcnt);
 err_free_css:
@@ -4497,7 +4491,7 @@ static long cgroup_create(struct cgroup *parent, const char *name,
 
 	base_files = cgroup_on_dfl(cgrp) ? cgroup_dfl_base_files
 					 : cgroup_legacy_base_files;
-	err = cgroup_addrm_files(cgrp, base_files, true);
+	err = cgroup_addrm_files(&cgrp->dummy_css, cgrp, base_files, true);
 	if (err)
 		goto err_destroy;
 
@@ -4629,7 +4623,7 @@ static void kill_css(struct cgroup_subsys_state *css)
 	 * This must happen before css is disassociated with its cgroup.
 	 * See seq_css() for details.
 	 */
-	cgroup_clear_dir(css->cgroup, 1 << css->ss->id);
+	css_clear_dir(css, css->cgroup);
 
 	/*
 	 * Killing would put the base ref, but we need to keep it alive
