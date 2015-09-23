@@ -352,6 +352,9 @@ static int cls_bpf_dump(struct tcf_proto *tp, unsigned long fh,
 
 	if (nla_put_u32(skb, TCA_BPF_CLASSID, prog->res.classid))
 		goto nla_put_failure;
+	if (prog->direct_action &&
+	    nla_put_u32(skb, TCA_BPF_FLAGS, TCA_BPF_FLAG_ACT_DIRECT))
+		goto nla_put_failure;
 	if (prog->bpf_ops) {
 		if (nla_put_u16(skb, TCA_BPF_OPS_LEN, prog->bpf_len))
 			goto nla_put_failure;
