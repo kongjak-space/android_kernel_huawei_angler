@@ -199,8 +199,7 @@ static int cls_bpf_configure(struct net *net, struct tcf_proto *tp,
 	    (!!tb[TCA_BPF_OPS_LEN] != !!tb[TCA_BPF_OPS]) ||
 	    (tb[TCA_BPF_NAME] && !extended) ||
 	    (flags & ~TCA_BPF_FLAG_ACT_DIRECT) ||
-	    (flags && (tb[TCA_BPF_ACT] || tb[TCA_BPF_POLICE])) ||
-	    !tb[TCA_BPF_CLASSID])
+	    (flags && (tb[TCA_BPF_ACT] || tb[TCA_BPF_POLICE])))
 		return -EINVAL;
 
 	ret = tcf_exts_validate(net, tp, tb, est, &prog->exts, &bpf_ext_map);
@@ -250,8 +249,10 @@ static int cls_bpf_configure(struct net *net, struct tcf_proto *tp,
 	}
 
 	prog->direct_action = flags & TCA_BPF_FLAG_ACT_DIRECT;
-	prog->res.classid = nla_get_u32(tb[TCA_BPF_CLASSID]);
-	tcf_bind_filter(tp, &prog->res, base);
+	if (tb[TCA_BPF_CLASSID]) {
+		prog->res.classid = nla_get_u32(tb[TCA_BPF_CLASSID]);
+		tcf_bind_filter(tp, &prog->res, base);
+	}
 
 	return 0;
 
