@@ -33,6 +33,8 @@ struct bpf_map {
 	u32 key_size;
 	u32 value_size;
 	u32 max_entries;
+	u32 pages;
+	struct user_struct *user;
 	struct bpf_map_ops *ops;
 	struct work_struct work;
 #ifdef CONFIG_SECURITY

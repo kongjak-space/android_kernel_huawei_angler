@@ -45,12 +45,39 @@ void bpf_register_map_type(struct bpf_map_type_list *tl)
 	list_add(&tl->list_node, &bpf_map_types);
 }
 
+static int bpf_map_charge_memlock(struct bpf_map *map)
+{
+	struct user_struct *user = get_current_user();
+	unsigned long memlock_limit;
+
+	memlock_limit = rlimit(RLIMIT_MEMLOCK) >> PAGE_SHIFT;
+
+	atomic_long_add(map->pages, &user->locked_vm);
+
+	if (atomic_long_read(&user->locked_vm) > memlock_limit) {
+		atomic_long_sub(map->pages, &user->locked_vm);
+		free_uid(user);
+		return -EPERM;
+	}
+	map->user = user;
+	return 0;
+}
+
+static void bpf_map_uncharge_memlock(struct bpf_map *map)
+{
+	struct user_struct *user = map->user;
+
+	atomic_long_sub(map->pages, &user->locked_vm);
+	free_uid(user);
+}
+
 /* called from workqueue */
 static void bpf_map_free_deferred(struct work_struct *work)
 {
 	struct bpf_map *map = container_of(work, struct bpf_map, work);
 
 	security_bpf_map_free(map);
+	bpf_map_uncharge_memlock(map);
 	/* implementation dependent freeing */
 	map->ops->map_free(map);
 }
@@ -140,14 +167,20 @@ static int map_create(union bpf_attr *attr)
 	if (err)
 		goto free_map;
 
+	err = bpf_map_charge_memlock(map);
+	if (err)
+		goto free_map_security;
+
 	err = bpf_map_new_fd(map, f_flags);
 
 	if (err < 0)
 		/* failed to allocate fd */
-		goto free_map_security;
+		goto free_map_uncharge;
 
 	return err;
 
+free_map_uncharge:
+	bpf_map_uncharge_memlock(map);
 free_map_security:
 	security_bpf_map_free(map);
 
