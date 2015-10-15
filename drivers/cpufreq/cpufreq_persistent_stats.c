@@ -482,10 +482,8 @@ static int create_persistent_stats_groups(void)
 	struct cpu_persistent_stats *cpu_stats;
 
 	/* Create toplevel persistent stats kobject. */
-	ret = cpufreq_get_global_kobject();
-
-	if (ret)
-		return ret;
+	if (!cpufreq_global_kobject)
+		return -ENODEV;
 
 	persistent_stats.persistent_stats_kobj =
 		kobject_create_and_add(persistent_stats.name,
@@ -494,9 +492,7 @@ static int create_persistent_stats_groups(void)
 	if (!persistent_stats.persistent_stats_kobj) {
 		pr_err("%s: Unable to create persistent_stats_kobj.\n",
 				__func__);
-		ret = -EINVAL;
-
-		goto abort_stats_kobj_create_failed;
+		return -ENOMEM;
 	}
 
 	ret = sysfs_create_file(
@@ -583,8 +579,6 @@ abort_reset_attr_create_failed:
 			&enable_attr.attr);
 abort_enable_attr_create_failed:
 	kobject_put(persistent_stats.persistent_stats_kobj);
-abort_stats_kobj_create_failed:
-	cpufreq_put_global_kobject();
 	return ret;
 }
 
@@ -608,7 +602,6 @@ static void remove_persistent_stats_groups(void)
 
 	/* Remove the root persistent stats kobject. */
 	kobject_put(persistent_stats.persistent_stats_kobj);
-	cpufreq_put_global_kobject();
 }
 
 static struct notifier_block cpufreq_stat_cpu_notifier __refdata = {
