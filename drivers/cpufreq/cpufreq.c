@@ -786,8 +786,10 @@ static int cpufreq_add_dev_interface(struct cpufreq_policy *policy)
 	struct freq_attr **drv_attr;
 	int ret = 0;
 
+	/* Keep the policy name independent of which sibling comes online first. */
 	ret = kobject_init_and_add(&policy->kobj, &ktype_cpufreq,
-				   cpufreq_global_kobject, "policy%u", policy->cpu);
+				   cpufreq_global_kobject, "policy%u",
+				   cpumask_first(policy->related_cpus));
 	if (ret)
 		goto err_out_kobj_put;
 
