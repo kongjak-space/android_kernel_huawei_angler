@@ -61,6 +61,7 @@ void mem_cgroup_events(struct mem_cgroup *memcg,
 		       unsigned int nr);
 
 bool mem_cgroup_low(struct mem_cgroup *root, struct mem_cgroup *memcg);
+void mem_cgroup_handle_over_high(void);
 
 /*
  * All "charge" functions with gfp_mask should use GFP_KERNEL or
@@ -251,6 +252,10 @@ static inline bool mem_cgroup_low(struct mem_cgroup *root,
 				  struct mem_cgroup *memcg)
 {
 	return false;
+}
+
+static inline void mem_cgroup_handle_over_high(void)
+{
 }
 
 static inline int mem_cgroup_newpage_charge(struct page *page,

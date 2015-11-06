@@ -56,6 +56,7 @@
 #include <linux/cpu.h>
 #include <linux/oom.h>
 #include <linux/file.h>
+#include <linux/tracehook.h>
 #include "internal.h"
 #include <net/sock.h>
 #include <net/ip.h>
@@ -2598,6 +2599,33 @@ static int __cpuinit memcg_cpu_hotplug_callback(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
+/*
+ * Scheduled by the charging path to reclaim excess memory on return to
+ * userspace, where it can consistently use GFP_KERNEL.
+ */
+void mem_cgroup_handle_over_high(void)
+{
+	unsigned int nr_pages = current->memcg_nr_pages_over_high;
+	struct mem_cgroup *memcg, *pos;
+
+	if (likely(!nr_pages))
+		return;
+
+	pos = memcg = try_get_mem_cgroup_from_mm(current->mm);
+	if (memcg) {
+		do {
+			u64 usage = res_counter_read_u64(&pos->res, RES_USAGE);
+
+			if (usage / PAGE_SIZE <= ACCESS_ONCE(pos->high))
+				continue;
+			mem_cgroup_events(pos, MEMCG_HIGH, 1);
+			try_to_free_mem_cgroup_pages(pos, nr_pages, GFP_KERNEL,
+						     false);
+		} while ((pos = parent_mem_cgroup(pos)));
+		css_put(&memcg->css);
+	}
+	current->memcg_nr_pages_over_high = 0;
+}
 
 /* See __mem_cgroup_try_charge() for details */
 enum {
@@ -2814,20 +2842,22 @@ again:
 
 	if (batch > nr_pages)
 		refill_stock(memcg, batch - nr_pages);
+
 	/*
-	 * If the hierarchy is above the normal consumption range,
-	 * make the charging task trim its excess contribution.
+	 * Schedule over-high reclaim from the return-to-userspace path.
+	 * The target is rechecked then in case the task has since moved.
 	 */
-	if ((gfp_mask & __GFP_WAIT) && cgroup_on_dfl(memcg->css.cgroup)) {
+	if (cgroup_on_dfl(memcg->css.cgroup)) {
 		struct mem_cgroup *pos = memcg;
 
 		do {
 			u64 usage = res_counter_read_u64(&pos->res, RES_USAGE);
 
-			if (usage / PAGE_SIZE <= ACCESS_ONCE(pos->high))
-				continue;
-			mem_cgroup_events(pos, MEMCG_HIGH, 1);
-			try_to_free_mem_cgroup_pages(pos, nr_pages, gfp_mask, false);
+			if (usage / PAGE_SIZE > ACCESS_ONCE(pos->high)) {
+				current->memcg_nr_pages_over_high += nr_pages;
+				set_notify_resume(current);
+				break;
+			}
 		} while ((pos = parent_mem_cgroup(pos)));
 	}
 	css_put(&memcg->css);
