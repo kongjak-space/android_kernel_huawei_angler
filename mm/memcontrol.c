@@ -2854,7 +2854,7 @@ again:
 			u64 usage = res_counter_read_u64(&pos->res, RES_USAGE);
 
 			if (usage / PAGE_SIZE > ACCESS_ONCE(pos->high)) {
-				current->memcg_nr_pages_over_high += nr_pages;
+				current->memcg_nr_pages_over_high += batch;
 				set_notify_resume(current);
 				break;
 			}
