@@ -1,4 +1,5 @@
-/* net/sched/sch_ingress.c - Ingress qdisc
+/* net/sched/sch_ingress.c - Ingress and clsact qdisc
+ *
  *              This program is free software; you can redistribute it and/or
  *              modify it under the terms of the GNU General Public License
  *              as published by the Free Software Foundation; either version
@@ -55,13 +56,13 @@ static struct tcf_proto **ingress_find_tcf(struct Qdisc *sch, unsigned long cl)
 
 /* --------------------------- Qdisc operations ---------------------------- */
 
-static int ingress_enqueue(struct sk_buff *skb, struct Qdisc *sch)
+static int ingress_classify(struct sk_buff *skb, struct Qdisc *sch,
+			    struct tcf_proto *chain)
 {
-	struct ingress_qdisc_data *p = qdisc_priv(sch);
-	struct tcf_result res;
+	struct tcf_result res = { 0 };
 	int result;
 
-	result = tc_classify(skb, p->filter_list, &res);
+	result = tc_classify(skb, chain, &res);
 
 	qdisc_bstats_update(sch, skb);
 	switch (result) {
@@ -73,6 +74,8 @@ static int ingress_enqueue(struct sk_buff *skb, struct Qdisc *sch)
 	case TC_ACT_QUEUED:
 		result = TC_ACT_STOLEN;
 		break;
+	case TC_ACT_REDIRECT:
+		break;
 	case TC_ACT_RECLASSIFY:
 	case TC_ACT_OK:
 		skb->tc_index = TC_H_MIN(res.classid);
@@ -82,6 +85,13 @@ static int ingress_enqueue(struct sk_buff *skb, struct Qdisc *sch)
 	}
 
 	return result;
+}
+
+static int ingress_enqueue(struct sk_buff *skb, struct Qdisc *sch)
+{
+	struct ingress_qdisc_data *p = qdisc_priv(sch);
+
+	return ingress_classify(skb, sch, p->filter_list);
 }
 
 /* ------------------------------------------------------------- */
@@ -128,16 +138,111 @@ static struct Qdisc_ops ingress_qdisc_ops __read_mostly = {
 	.owner		=	THIS_MODULE,
 };
 
+static unsigned long clsact_get(struct Qdisc *sch, u32 classid)
+{
+	if (TC_H_MAJ(classid) != sch->handle)
+		return 0;
+
+	switch (TC_H_MIN(classid)) {
+	case TC_H_MIN_INGRESS:
+	case TC_H_MIN_EGRESS:
+		return TC_H_MIN(classid);
+	default:
+		return 0;
+	}
+}
+
+static unsigned long clsact_bind_filter(struct Qdisc *sch, unsigned long parent,
+					u32 classid)
+{
+	return clsact_get(sch, classid);
+}
+
+static struct tcf_proto **clsact_find_tcf(struct Qdisc *sch, unsigned long cl)
+{
+	struct clsact_sched_data *p = qdisc_priv(sch);
+
+	switch (cl) {
+	case TC_H_MIN_INGRESS:
+		return &p->ingress;
+	case TC_H_MIN_EGRESS:
+		return &p->egress;
+	default:
+		return NULL;
+	}
+}
+
+static int clsact_enqueue(struct sk_buff *skb, struct Qdisc *sch)
+{
+	struct clsact_sched_data *p = qdisc_priv(sch);
+
+	if (!p->ingress)
+		return TC_ACT_OK;
+
+	return ingress_classify(skb, sch, p->ingress);
+}
+
+static int clsact_init(struct Qdisc *sch, struct nlattr *opt)
+{
+	if (sch->parent != TC_H_CLSACT || !(sch->flags & TCQ_F_INGRESS))
+		return -EOPNOTSUPP;
+
+	sch->flags |= TCQ_F_CLSACT;
+	net_inc_egress_queue();
+	return 0;
+}
+
+static void clsact_destroy(struct Qdisc *sch)
+{
+	struct clsact_sched_data *p = qdisc_priv(sch);
+
+	tcf_destroy_chain(&p->ingress);
+	tcf_destroy_chain(&p->egress);
+	net_dec_egress_queue();
+}
+
+static const struct Qdisc_class_ops clsact_class_ops = {
+	.leaf		=	ingress_leaf,
+	.get		=	clsact_get,
+	.put		=	ingress_put,
+	.walk		=	ingress_walk,
+	.tcf_chain	=	clsact_find_tcf,
+	.bind_tcf	=	clsact_bind_filter,
+	.unbind_tcf	=	ingress_put,
+};
+
+static struct Qdisc_ops clsact_qdisc_ops __read_mostly = {
+	.cl_ops		=	&clsact_class_ops,
+	.id		=	"clsact",
+	.priv_size	=	sizeof(struct clsact_sched_data),
+	.enqueue	=	clsact_enqueue,
+	.init		=	clsact_init,
+	.destroy	=	clsact_destroy,
+	.dump		=	ingress_dump,
+	.owner		=	THIS_MODULE,
+};
+
 static int __init ingress_module_init(void)
 {
-	return register_qdisc(&ingress_qdisc_ops);
+	int err;
+
+	err = register_qdisc(&ingress_qdisc_ops);
+	if (err)
+		return err;
+
+	err = register_qdisc(&clsact_qdisc_ops);
+	if (err)
+		unregister_qdisc(&ingress_qdisc_ops);
+	return err;
 }
 
 static void __exit ingress_module_exit(void)
 {
+	unregister_qdisc(&clsact_qdisc_ops);
 	unregister_qdisc(&ingress_qdisc_ops);
 }
 
 module_init(ingress_module_init)
 module_exit(ingress_module_exit)
 MODULE_LICENSE("GPL");
+MODULE_ALIAS("sch_clsact");

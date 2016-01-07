@@ -57,6 +57,7 @@ struct Qdisc {
 				      * Its true for MQ/MQPRIO slaves, or non
 				      * multiqueue device.
 				      */
+#define TCQ_F_CLSACT		0x20
 #define TCQ_F_WARN_NONWC	(1 << 16)
 	int			padded;
 	const struct Qdisc_ops	*ops;
@@ -374,6 +375,17 @@ extern void __qdisc_calculate_pkt_len(struct sk_buff *skb,
 extern void tcf_destroy(struct tcf_proto *tp);
 extern void tcf_destroy_chain(struct tcf_proto **fl);
 int skb_do_redirect(struct sk_buff *);
+
+#if IS_ENABLED(CONFIG_NET_SCH_INGRESS)
+struct clsact_sched_data {
+	struct tcf_proto	*ingress;
+	struct tcf_proto	*egress;
+};
+
+DECLARE_PER_CPU(unsigned int, tc_classify_depth);
+void net_inc_egress_queue(void);
+void net_dec_egress_queue(void);
+#endif
 
 /* Reset all TX qdiscs greater then index of a device.  */
 static inline void qdisc_reset_all_tx_gt(struct net_device *dev, unsigned int i)

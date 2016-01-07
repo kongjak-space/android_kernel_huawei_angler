@@ -94,6 +94,7 @@
 #include <linux/ethtool.h>
 #include <linux/notifier.h>
 #include <linux/skbuff.h>
+#include <linux/filter.h>
 #include <net/net_namespace.h>
 #include <net/sock.h>
 #include <linux/rtnetlink.h>
@@ -1669,32 +1670,56 @@ static inline bool is_skb_forwardable(struct net_device *dev,
  */
 int dev_forward_skb(struct net_device *dev, struct sk_buff *skb)
 {
+	bool raw_ip = !dev->hard_header_len &&
+		      (dev->type == ARPHRD_RAWIP || dev->type == ARPHRD_NONE);
+
 	if (skb_shinfo(skb)->tx_flags & SKBTX_DEV_ZEROCOPY) {
-		if (skb_copy_ubufs(skb, GFP_ATOMIC)) {
-			atomic_long_inc(&dev->rx_dropped);
-			kfree_skb(skb);
-			return NET_RX_DROP;
-		}
+		if (skb_copy_ubufs(skb, GFP_ATOMIC))
+			goto drop;
 	}
 
 	skb_orphan(skb);
 
-	if (unlikely(!is_skb_forwardable(dev, skb))) {
-		atomic_long_inc(&dev->rx_dropped);
-		kfree_skb(skb);
-		return NET_RX_DROP;
+	if (unlikely(!is_skb_forwardable(dev, skb)))
+		goto drop;
+
+	if (raw_ip) {
+		unsigned int version;
+
+		if (skb_network_offset(skb) || !pskb_may_pull(skb, 1))
+			goto drop;
+
+		version = skb->data[0] >> 4;
+		if ((skb->protocol != htons(ETH_P_IP) || version != 4) &&
+		    (skb->protocol != htons(ETH_P_IPV6) || version != 6))
+			goto drop;
+	} else if (unlikely(!pskb_may_pull(skb, ETH_HLEN))) {
+		goto drop;
 	}
+
 	skb->skb_iif = 0;
 	skb->dev = dev;
 	skb_dst_drop(skb);
 	skb->tstamp.tv64 = 0;
 	skb->pkt_type = PACKET_HOST;
-	skb->protocol = eth_type_trans(skb, dev);
+	if (raw_ip) {
+		skb_reset_mac_header(skb);
+		skb_reset_network_header(skb);
+		skb_reset_mac_len(skb);
+	} else {
+		skb->protocol = eth_type_trans(skb, dev);
+		skb_postpull_rcsum(skb, skb_mac_header(skb), ETH_HLEN);
+	}
 	skb->mark = 0;
 	secpath_reset(skb);
 	nf_reset(skb);
 	nf_reset_trace(skb);
 	return netif_rx(skb);
+
+drop:
+	atomic_long_inc(&dev->rx_dropped);
+	kfree_skb(skb);
+	return NET_RX_DROP;
 }
 EXPORT_SYMBOL_GPL(dev_forward_skb);
 
@@ -2783,6 +2808,97 @@ int dev_loopback_xmit(struct sk_buff *skb)
 }
 EXPORT_SYMBOL(dev_loopback_xmit);
 
+#if IS_ENABLED(CONFIG_NET_SCH_INGRESS)
+static struct static_key egress_needed __read_mostly;
+
+void net_inc_egress_queue(void)
+{
+	static_key_slow_inc(&egress_needed);
+}
+EXPORT_SYMBOL_GPL(net_inc_egress_queue);
+
+void net_dec_egress_queue(void)
+{
+	static_key_slow_dec(&egress_needed);
+}
+EXPORT_SYMBOL_GPL(net_dec_egress_queue);
+
+static struct sk_buff *sch_handle_egress(struct sk_buff *skb, int *ret,
+					struct net_device *dev)
+{
+	struct tcf_result cl_res = { 0 };
+	const struct clsact_sched_data *p;
+	struct netdev_queue *rxq;
+	struct Qdisc *q;
+	int result;
+
+	rxq = rcu_dereference_bh(dev->ingress_queue);
+	if (!rxq)
+		return skb;
+
+	q = rcu_dereference_bh(rxq->qdisc);
+	if (!(q->flags & TCQ_F_CLSACT))
+		return skb;
+
+	p = qdisc_priv(q);
+	if (!ACCESS_ONCE(p->egress))
+		return skb;
+
+	/* Old classifiers may transmit inline while holding their qdisc
+	 * lock. Do not take another classifier lock from such a path.
+	 */
+	if (unlikely(__this_cpu_read(tc_classify_depth))) {
+		*ret = NET_XMIT_DROP;
+		goto drop;
+	}
+
+	skb = skb_share_check(skb, GFP_ATOMIC);
+	if (unlikely(!skb)) {
+		*ret = NET_XMIT_DROP;
+		return NULL;
+	}
+
+	spin_lock(qdisc_lock(q));
+	if (unlikely(test_bit(__QDISC_STATE_DEACTIVATED, &q->state)) ||
+	    !p->egress) {
+		spin_unlock(qdisc_lock(q));
+		return skb;
+	}
+
+	skb->tc_verd = SET_TC_AT(skb->tc_verd, AT_EGRESS);
+	qdisc_pkt_len_init(skb);
+	qdisc_bstats_update(q, skb);
+	result = tc_classify(skb, p->egress, &cl_res);
+	if (result == TC_ACT_SHOT)
+		q->qstats.drops++;
+	spin_unlock(qdisc_lock(q));
+
+	switch (result) {
+	case TC_ACT_OK:
+	case TC_ACT_RECLASSIFY:
+		skb->tc_index = TC_H_MIN(cl_res.classid);
+		break;
+	case TC_ACT_SHOT:
+		*ret = NET_XMIT_DROP;
+		goto drop;
+	case TC_ACT_STOLEN:
+	case TC_ACT_QUEUED:
+		*ret = NET_XMIT_SUCCESS;
+		goto drop;
+	case TC_ACT_REDIRECT:
+		skb_do_redirect(skb);
+		*ret = NET_XMIT_SUCCESS;
+		return NULL;
+	}
+
+	return skb;
+
+drop:
+	kfree_skb(skb);
+	return NULL;
+}
+#endif
+
 /**
  *	dev_queue_xmit - transmit a buffer
  *	@skb: buffer to transmit
@@ -2823,6 +2939,14 @@ int dev_queue_xmit(struct sk_buff *skb)
 	rcu_read_lock_bh();
 
 	skb_update_prio(skb);
+
+#if IS_ENABLED(CONFIG_NET_SCH_INGRESS)
+	if (static_key_false(&egress_needed)) {
+		skb = sch_handle_egress(skb, &rc, dev);
+		if (!skb)
+			goto out;
+	}
+#endif
 
 	txq = netdev_pick_tx(dev, skb);
 	q = rcu_dereference_bh(txq->qdisc);
@@ -3320,12 +3444,11 @@ EXPORT_SYMBOL_GPL(br_fdb_test_addr_hook);
  * the ingress scheduler, you just can't add policies on ingress.
  *
  */
-static int ing_filter(struct sk_buff *skb, struct netdev_queue *rxq)
+static int ing_filter(struct sk_buff *skb, struct Qdisc *q)
 {
 	struct net_device *dev = skb->dev;
 	u32 ttl = G_TC_RTTL(skb->tc_verd);
 	int result = TC_ACT_OK;
-	struct Qdisc *q;
 
 	if (unlikely(MAX_RED_LOOP < ttl++)) {
 		net_warn_ratelimited("Redir loop detected Dropping packet (%d->%d)\n",
@@ -3336,48 +3459,81 @@ static int ing_filter(struct sk_buff *skb, struct netdev_queue *rxq)
 	skb->tc_verd = SET_TC_RTTL(skb->tc_verd, ttl);
 	skb->tc_verd = SET_TC_AT(skb->tc_verd, AT_INGRESS);
 
-	q = rxq->qdisc;
-	if (q != &noop_qdisc) {
-		spin_lock(qdisc_lock(q));
-		if (likely(!test_bit(__QDISC_STATE_DEACTIVATED, &q->state)))
-			result = qdisc_enqueue_root(skb, q);
-		spin_unlock(qdisc_lock(q));
-	}
+	spin_lock(qdisc_lock(q));
+	if (likely(!test_bit(__QDISC_STATE_DEACTIVATED, &q->state)))
+		result = qdisc_enqueue_root(skb, q);
+	spin_unlock(qdisc_lock(q));
 
 	return result;
 }
 
-static inline struct sk_buff *handle_ing(struct sk_buff *skb,
-					 struct packet_type **pt_prev,
-					 int *ret, struct net_device *orig_dev)
+static inline struct sk_buff *
+sch_handle_ingress(struct sk_buff *skb, struct packet_type **pt_prev, int *ret,
+		   struct net_device *orig_dev)
 {
 	struct netdev_queue *rxq = rcu_dereference(skb->dev->ingress_queue);
+	struct Qdisc *q;
 
-	if (!rxq || rxq->qdisc == &noop_qdisc)
+	if (!rxq)
 		goto out;
+
+	q = rcu_dereference(rxq->qdisc);
+	if (q == &noop_qdisc)
+		goto out;
+
+#if IS_ENABLED(CONFIG_NET_SCH_INGRESS)
+	if (q->flags & TCQ_F_CLSACT) {
+		const struct clsact_sched_data *p = qdisc_priv(q);
+
+		if (!ACCESS_ONCE(p->ingress))
+			goto out;
+	}
+#endif
 
 	if (*pt_prev) {
 		*ret = deliver_skb(skb, *pt_prev, orig_dev);
 		*pt_prev = NULL;
 	}
 
-	switch (ing_filter(skb, rxq)) {
+#if IS_ENABLED(CONFIG_NET_SCH_INGRESS)
+	if ((q->flags & TCQ_F_CLSACT) &&
+	    unlikely(__this_cpu_read(tc_classify_depth))) {
+		*ret = NET_RX_DROP;
+		kfree_skb(skb);
+		return NULL;
+	}
+#endif
+
+	skb = skb_share_check(skb, GFP_ATOMIC);
+	if (unlikely(!skb)) {
+		*ret = NET_RX_DROP;
+		return NULL;
+	}
+
+	switch (ing_filter(skb, q)) {
 	case TC_ACT_SHOT:
 	case TC_ACT_STOLEN:
 		kfree_skb(skb);
 		return NULL;
-#ifdef CONFIG_BPF_SYSCALL
 	case TC_ACT_REDIRECT:
-		if (unlikely(skb->mac_len > skb_headroom(skb))) {
-			kfree_skb(skb);
-			return NULL;
+		if (skb->mac_len && skb_mac_header_was_set(skb)) {
+			unsigned int mac_len = skb->mac_len;
+
+			if (unlikely(mac_len > skb_headroom(skb))) {
+				*ret = NET_RX_DROP;
+				kfree_skb(skb);
+				return NULL;
+			}
+
+			skb_push(skb, mac_len);
+			if (skb->ip_summed == CHECKSUM_COMPLETE)
+				skb->csum = csum_add(skb->csum,
+						    csum_partial(skb->data,
+								 mac_len, 0));
 		}
-		__skb_push(skb, skb->mac_len);
 		skb_do_redirect(skb);
+		*ret = NET_RX_SUCCESS;
 		return NULL;
-#endif
-	default:
-		break;
 	}
 
 out:
@@ -3532,7 +3688,7 @@ another_round:
 
 skip_taps:
 #ifdef CONFIG_NET_CLS_ACT
-	skb = handle_ing(skb, &pt_prev, &ret, orig_dev);
+	skb = sch_handle_ingress(skb, &pt_prev, &ret, orig_dev);
 	if (!skb)
 		goto out;
 ncls:

@@ -1040,7 +1040,7 @@ static int tc_get_qdisc(struct sk_buff *skb, struct nlmsghdr *n)
 	clid = tcm->tcm_parent;
 	if (clid) {
 		if (clid != TC_H_ROOT) {
-			if (TC_H_MAJ(clid) != TC_H_MAJ(TC_H_INGRESS)) {
+			if (clid != TC_H_INGRESS) {
 				p = qdisc_lookup(dev, TC_H_MAJ(clid));
 				if (!p)
 					return -ENOENT;
@@ -1142,6 +1142,11 @@ replay:
 	if (!dev)
 		return -ENODEV;
 
+	/* The ingress parent and its qdisc handle are reserved. */
+	if (clid && tcm->tcm_handle &&
+	    ((clid == TC_H_INGRESS) !=
+	     (tcm->tcm_handle == TC_H_MAKE(TC_H_INGRESS, 0))))
+		return -EINVAL;
 
 	if (clid) {
 		if (clid != TC_H_ROOT) {
@@ -1743,6 +1748,10 @@ done:
 	return skb->len;
 }
 
+#if IS_ENABLED(CONFIG_NET_SCH_INGRESS)
+DEFINE_PER_CPU(unsigned int, tc_classify_depth);
+#endif
+
 /* Main classifier routine: scans classifier chain attached
  * to this qdisc, (optionally) tests for protocol and asks
  * specific classifiers.
@@ -1757,7 +1766,14 @@ int tc_classify_compat(struct sk_buff *skb, const struct tcf_proto *tp,
 		if (tp->protocol != protocol &&
 		    tp->protocol != htons(ETH_P_ALL))
 			continue;
+#if IS_ENABLED(CONFIG_NET_SCH_INGRESS)
+		get_cpu_var(tc_classify_depth)++;
+#endif
 		err = tp->classify(skb, tp, res);
+#if IS_ENABLED(CONFIG_NET_SCH_INGRESS)
+		__this_cpu_dec(tc_classify_depth);
+		put_cpu_var(tc_classify_depth);
+#endif
 
 		if (err >= 0) {
 #ifdef CONFIG_NET_CLS_ACT
