@@ -109,6 +109,8 @@ enum bpf_attach_type {
 #define BPF_NOEXIST	1 /* create new element if it didn't exist */
 #define BPF_EXIST	2 /* update existing element */
 
+#define BPF_F_NO_PREALLOC	(1U << 0)
+
 /* Flags for accessing BPF objects from userspace. */
 #define BPF_F_RDONLY	(1U << 3)
 #define BPF_F_WRONLY	(1U << 4)

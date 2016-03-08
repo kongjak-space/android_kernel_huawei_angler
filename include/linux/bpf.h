@@ -33,6 +33,7 @@ struct bpf_map {
 	u32 key_size;
 	u32 value_size;
 	u32 max_entries;
+	u32 map_flags;
 	u32 pages;
 	struct user_struct *user;
 	struct bpf_map_ops *ops;
@@ -178,6 +179,7 @@ struct bpf_map *bpf_map_get(u32 ufd);
 struct bpf_map *bpf_map_inc(struct bpf_map *map);
 int bpf_map_new_fd(struct bpf_map *map, int flags);
 int bpf_get_file_flag(u32 flags);
+int bpf_map_precharge_memlock(u32 pages);
 int bpf_prog_new_fd(struct bpf_prog *prog);
 int bpf_obj_pin_user(u32 ufd, const char __user *pathname);
 int bpf_obj_get_user(const char __user *pathname, u32 flags);
