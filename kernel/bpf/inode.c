@@ -34,10 +34,10 @@ static void *bpf_any_get(void *raw, enum bpf_type type)
 {
 	switch (type) {
 	case BPF_TYPE_PROG:
-		atomic_inc(&((struct bpf_prog *)raw)->aux->refcnt);
+		raw = bpf_prog_inc(raw);
 		break;
 	case BPF_TYPE_MAP:
-		atomic_inc(&((struct bpf_map *)raw)->refcnt);
+		raw = bpf_map_inc(raw);
 		break;
 	default:
 		WARN_ON_ONCE(1);
@@ -68,7 +68,7 @@ static void *bpf_fd_probe_obj(u32 ufd, enum bpf_type *type)
 
 	*type = BPF_TYPE_MAP;
 	raw = bpf_map_get(ufd);
-	if (IS_ERR(raw)) {
+	if (raw == ERR_PTR(-EINVAL)) {
 		*type = BPF_TYPE_PROG;
 		raw = bpf_prog_get(ufd);
 	}
@@ -291,7 +291,8 @@ static void *bpf_obj_do_get(const struct filename *pathname,
 		goto out;
 
 	raw = bpf_any_get(inode->i_private, *type);
-	touch_atime(&path);
+	if (!IS_ERR(raw))
+		touch_atime(&path);
 
 	path_put(&path);
 	return raw;
