@@ -45,6 +45,8 @@
 #include <linux/seccomp.h>
 #include <linux/if_vlan.h>
 #include <linux/bpf.h>
+#include <linux/pkt_cls.h>
+#include <net/sch_generic.h>
 
 /**
  *	sk_filter_trim_cap - run a packet through a socket filter
@@ -1337,6 +1339,45 @@ static const struct bpf_func_proto *tc_cls_act_func_proto(enum bpf_func_id func_
 	}
 }
 
+struct bpf_skb_data_end {
+	struct qdisc_skb_cb qdisc_cb;
+	void *data_end;
+};
+
+static inline void bpf_compute_data_end(struct sk_buff *skb)
+{
+	struct bpf_skb_data_end *cb = (struct bpf_skb_data_end *)skb->cb;
+
+	BUILD_BUG_ON(sizeof(*cb) > FIELD_SIZEOF(struct sk_buff, cb));
+	cb->data_end = skb->data + skb_headlen(skb);
+}
+
+int bpf_run_tc_classifier(const struct bpf_prog *prog, struct sk_buff *skb)
+{
+	unsigned int mac_len = 0;
+	int ret;
+
+#ifdef CONFIG_NET_CLS_ACT
+	if (G_TC_AT(skb->tc_verd) & AT_INGRESS)
+		mac_len = skb->mac_len;
+#endif
+	this_cpu_ptr(&redirect_info)->ifindex = 0;
+	if (unlikely(mac_len > skb_headroom(skb) || skb_shared(skb)))
+		return TC_ACT_SHOT;
+
+	__skb_push(skb, mac_len);
+	if (mac_len && skb->ip_summed == CHECKSUM_COMPLETE)
+		skb->csum = csum_add(skb->csum, csum_partial(skb->data, mac_len, 0));
+	bpf_compute_data_end(skb);
+	ret = BPF_PROG_RUN(prog, skb);
+	if (mac_len) {
+		skb_postpull_rcsum(skb, skb->data, mac_len);
+		__skb_pull(skb, mac_len);
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(bpf_run_tc_classifier);
+
 static bool sock_filter_is_valid_access(int off, int size, enum bpf_access_type type)
 {
 	/* only read is allowed */
@@ -1344,7 +1385,7 @@ static bool sock_filter_is_valid_access(int off, int size, enum bpf_access_type 
 		return false;
 
 	/* check bounds */
-	if (off < 0 || off >= sizeof(struct __sk_buff))
+	if (off < 0 || off > offsetof(struct __sk_buff, ifindex))
 		return false;
 
 	/* disallow misaligned access */
@@ -1426,6 +1467,19 @@ static u32 sk_filter_convert_ctx_access(int dst_reg, int src_reg, int ctx_off,
 	case offsetof(struct __sk_buff, vlan_tci):
 		return convert_skb_access(SKF_AD_VLAN_TAG,
 					  dst_reg, src_reg, insn);
+
+	case offsetof(struct __sk_buff, data):
+		*insn++ = BPF_LDX_MEM(bytes_to_bpf_size(FIELD_SIZEOF(struct sk_buff, data)),
+				      dst_reg, src_reg,
+				      offsetof(struct sk_buff, data));
+		break;
+
+	case offsetof(struct __sk_buff, data_end):
+		ctx_off = offsetof(struct sk_buff, cb) +
+			  offsetof(struct bpf_skb_data_end, data_end);
+		*insn++ = BPF_LDX_MEM(bytes_to_bpf_size(sizeof(void *)),
+				      dst_reg, src_reg, ctx_off);
+		break;
 	}
 
 	return insn - insn_buf;

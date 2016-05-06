@@ -336,6 +336,16 @@ struct sk_filter {
 
 #define BPF_PROG_RUN(filter, ctx)  (*filter->bpf_func)(ctx, filter->insnsi)
 
+#ifdef CONFIG_BPF_SYSCALL
+int bpf_run_tc_classifier(const struct bpf_prog *prog, struct sk_buff *skb);
+#else
+static inline int bpf_run_tc_classifier(const struct bpf_prog *prog,
+					struct sk_buff *skb)
+{
+	return BPF_PROG_RUN(prog, skb);
+}
+#endif
+
 static inline unsigned int bpf_prog_size(unsigned int proglen)
 {
 	return max(sizeof(struct bpf_prog),

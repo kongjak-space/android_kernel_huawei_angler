@@ -68,7 +68,8 @@ static int cls_bpf_classify(struct sk_buff *skb, const struct tcf_proto *tp,
 		int filter_res;
 
 		rcu_read_lock();
-		filter_res = BPF_PROG_RUN(prog->filter, skb);
+		filter_res = prog->bpf_ops ? BPF_PROG_RUN(prog->filter, skb) :
+					    bpf_run_tc_classifier(prog->filter, skb);
 		rcu_read_unlock();
 
 		if (prog->direct_action) {
