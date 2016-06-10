@@ -1239,6 +1239,35 @@ static const struct bpf_func_proto bpf_get_socket_cookie_proto = {
 
 #define BPF_IS_REDIRECT_INGRESS(flags)	((flags) & 1)
 
+static inline int __bpf_rx_skb(struct net_device *dev, struct sk_buff *skb)
+{
+#ifdef CONFIG_NET_CLS_ACT
+	if ((G_TC_AT(skb->tc_verd) & AT_INGRESS) &&
+	    skb->ip_summed == CHECKSUM_COMPLETE)
+		skb->csum = csum_add(skb->csum,
+				    csum_partial(skb->data, skb->mac_len, 0));
+#endif
+	return dev_forward_skb(dev, skb);
+}
+
+static inline int __bpf_tx_skb(struct net_device *dev, struct sk_buff *skb)
+{
+	int ret;
+
+	if (unlikely(__this_cpu_read(xmit_recursion) > XMIT_RECURSION_LIMIT)) {
+		net_crit_ratelimited("bpf: recursion limit reached on datapath, buggy bpf program?\n");
+		kfree_skb(skb);
+		return -ENETDOWN;
+	}
+
+	skb->dev = dev;
+	__this_cpu_inc(xmit_recursion);
+	ret = dev_queue_xmit(skb);
+	__this_cpu_dec(xmit_recursion);
+
+	return ret;
+}
+
 struct redirect_info {
 	u32 ifindex;
 	u32 flags;
@@ -1266,11 +1295,8 @@ int skb_do_redirect(struct sk_buff *skb)
 		return -EINVAL;
 	}
 
-	if (BPF_IS_REDIRECT_INGRESS(ri->flags))
-		return dev_forward_skb(dev, skb);
-
-	skb->dev = dev;
-	return dev_queue_xmit(skb);
+	return BPF_IS_REDIRECT_INGRESS(ri->flags) ?
+	       __bpf_rx_skb(dev, skb) : __bpf_tx_skb(dev, skb);
 }
 
 static const struct bpf_func_proto bpf_redirect_proto = {
