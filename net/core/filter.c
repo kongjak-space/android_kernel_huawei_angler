@@ -1651,7 +1651,9 @@ int bpf_run_tc_classifier(const struct bpf_prog *prog, struct sk_buff *skb)
 }
 EXPORT_SYMBOL_GPL(bpf_run_tc_classifier);
 
-static bool sock_filter_is_valid_access(int off, int size, enum bpf_access_type type)
+static bool sock_filter_is_valid_access(int off, int size,
+					enum bpf_access_type type,
+					enum bpf_reg_type *reg_type)
 {
 	/* only read is allowed */
 	if (type != BPF_READ)
@@ -1670,6 +1672,24 @@ static bool sock_filter_is_valid_access(int off, int size, enum bpf_access_type 
 		return false;
 
 	return true;
+}
+
+static bool tc_cls_act_is_valid_access(int off, int size,
+				       enum bpf_access_type type,
+				       enum bpf_reg_type *reg_type)
+{
+	if (type != BPF_READ || size != sizeof(u32))
+		return false;
+	switch (off) {
+	case offsetof(struct __sk_buff, data):
+		*reg_type = PTR_TO_PACKET;
+		return true;
+	case offsetof(struct __sk_buff, data_end):
+		*reg_type = PTR_TO_PACKET_END;
+		return true;
+	default:
+		return sock_filter_is_valid_access(off, size, type, reg_type);
+	}
 }
 
 static u32 sk_filter_convert_ctx_access(int dst_reg, int src_reg, int ctx_off,
@@ -1766,7 +1786,7 @@ static struct bpf_verifier_ops sock_filter_ops = {
 
 static struct bpf_verifier_ops tc_cls_act_ops = {
 	.get_func_proto = tc_cls_act_func_proto,
-	.is_valid_access = sock_filter_is_valid_access,
+	.is_valid_access = tc_cls_act_is_valid_access,
 	.convert_ctx_access = sk_filter_convert_ctx_access,
 };
 
