@@ -1542,9 +1542,71 @@ static const struct bpf_func_proto bpf_skb_change_proto_proto = {
 	.arg3_type	= ARG_ANYTHING,
 };
 
+static int bpf_try_make_writable(struct sk_buff *skb, unsigned int len)
+{
+	int err;
+
+	if (!pskb_may_pull(skb, len))
+		err = -ENOMEM;
+	else if (!skb_cloned(skb) || skb_clone_writable(skb, len))
+		err = 0;
+	else
+		err = pskb_expand_head(skb, 0, 0, GFP_ATOMIC);
+	bpf_compute_data_end(skb);
+	return err;
+}
+
+static u64 bpf_skb_pull_data(u64 ctx, u64 length, u64 r3, u64 r4, u64 r5)
+{
+	struct sk_buff *skb = (void *)(unsigned long)ctx;
+	u32 len = length;
+
+	/* Idea is the following: should the needed direct read/write
+	 * test fail during runtime, we can pull in more data and redo
+	 * again, since implicitly, we invalidate previous checks here.
+	 *
+	 * Or, since we know how much we need to make read/writeable,
+	 * this can be done once at the program beginning for direct
+	 * access case. By this we overcome limitations of only current
+	 * headroom being accessible.
+	 */
+	return bpf_try_make_writable(skb, len ? : skb_headlen(skb));
+}
+
+static const struct bpf_func_proto bpf_skb_pull_data_proto = {
+	.func		= bpf_skb_pull_data,
+	.gpl_only	= false,
+	.ret_type	= RET_INTEGER,
+	.arg1_type	= ARG_PTR_TO_CTX,
+	.arg2_type	= ARG_ANYTHING,
+};
+
+static u64 bpf_csum_update(u64 ctx, u64 sum, u64 r3, u64 r4, u64 r5)
+{
+	struct sk_buff *skb = (void *)(unsigned long)ctx;
+	__wsum csum = (__force __wsum)(u32)sum;
+
+	/* The interface is to be used in combination with bpf_csum_diff()
+	 * for direct packet writes. csum rotation for alignment as well
+	 * as emulating csum_sub() can be done from the eBPF program.
+	 */
+	if (skb->ip_summed == CHECKSUM_COMPLETE)
+		return (skb->csum = csum_add(skb->csum, csum));
+
+	return -ENOTSUPP;
+}
+
+static const struct bpf_func_proto bpf_csum_update_proto = {
+	.func		= bpf_csum_update,
+	.gpl_only	= false,
+	.ret_type	= RET_INTEGER,
+	.arg1_type	= ARG_PTR_TO_CTX,
+	.arg2_type	= ARG_ANYTHING,
+};
+
 bool bpf_helper_changes_skb_data(void *func)
 {
-	return func == bpf_skb_change_proto;
+	return func == bpf_skb_change_proto || func == bpf_skb_pull_data;
 }
 
 static const struct bpf_func_proto *tc_cls_act_func_proto(enum bpf_func_id func_id)
@@ -1554,6 +1616,10 @@ static const struct bpf_func_proto *tc_cls_act_func_proto(enum bpf_func_id func_
 		return &bpf_redirect_proto;
 	case BPF_FUNC_skb_change_proto:
 		return &bpf_skb_change_proto_proto;
+	case BPF_FUNC_skb_pull_data:
+		return &bpf_skb_pull_data_proto;
+	case BPF_FUNC_csum_update:
+		return &bpf_csum_update_proto;
 	default:
 		return sock_filter_func_proto(func_id);
 	}

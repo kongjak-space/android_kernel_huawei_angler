@@ -165,6 +165,8 @@ enum bpf_func_id {
 	BPF_FUNC_redirect = 23,
 	BPF_FUNC_skb_load_bytes = 26,
 	BPF_FUNC_skb_change_proto = 31,
+	BPF_FUNC_skb_pull_data = 39,
+	BPF_FUNC_csum_update = 40,
 	BPF_FUNC_get_socket_cookie = 46,
 	BPF_FUNC_get_socket_uid = 47,
 	__BPF_FUNC_MAX_ID,
