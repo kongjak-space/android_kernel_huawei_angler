@@ -1206,8 +1206,8 @@ static const struct bpf_func_proto bpf_skb_load_bytes_proto = {
 	.ret_type	= RET_INTEGER,
 	.arg1_type	= ARG_PTR_TO_CTX,
 	.arg2_type	= ARG_ANYTHING,
-	.arg3_type	= ARG_PTR_TO_STACK,
-	.arg4_type	= ARG_CONST_STACK_WRITE_SIZE,
+	.arg3_type	= ARG_PTR_TO_RAW_STACK,
+	.arg4_type	= ARG_CONST_STACK_SIZE,
 };
 
 static u64 bpf_get_socket_uid(u64 ctx, u64 r2, u64 r3, u64 r4, u64 r5)
@@ -1684,7 +1684,8 @@ int bpf_run_tc_classifier(const struct bpf_prog *prog, struct sk_buff *skb)
 		mac_len = skb->mac_len;
 #endif
 	this_cpu_ptr(&redirect_info)->ifindex = 0;
-	if (unlikely(mac_len > skb_headroom(skb) || skb_shared(skb)))
+	if (unlikely(mac_len > skb_headroom(skb) || skb_shared(skb) ||
+		     (prog->aux->writes_pkt_data && skb_unclone(skb, GFP_ATOMIC))))
 		return TC_ACT_SHOT;
 
 	__skb_push(skb, mac_len);
@@ -1741,8 +1742,10 @@ static bool tc_cls_act_is_valid_access(int off, int size,
 	}
 }
 
-static u32 sk_filter_convert_ctx_access(int dst_reg, int src_reg, int ctx_off,
-					struct bpf_insn *insn_buf)
+static u32 sk_filter_convert_ctx_access(enum bpf_access_type type, int dst_reg,
+					int src_reg, int ctx_off,
+					struct bpf_insn *insn_buf,
+					struct bpf_prog *prog)
 {
 	struct bpf_insn *insn = insn_buf;
 

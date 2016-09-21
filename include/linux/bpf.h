@@ -60,7 +60,7 @@ struct bpf_map *__bpf_map_get(struct fd f);
 
 /* function argument constraints */
 enum bpf_arg_type {
-	ARG_ANYTHING = 0,	/* any argument is ok */
+	ARG_DONTCARE = 0,
 
 	/* the following constraints used to prototype
 	 * bpf_map_lookup/update/delete_elem() functions
@@ -75,7 +75,9 @@ enum bpf_arg_type {
 	ARG_PTR_TO_STACK,	/* any pointer to eBPF program stack */
 	ARG_CONST_STACK_SIZE,	/* number of bytes accessed from stack */
 	ARG_PTR_TO_CTX,
-	ARG_CONST_STACK_WRITE_SIZE,
+	ARG_PTR_TO_RAW_STACK,
+	ARG_CONST_STACK_SIZE_OR_ZERO,
+	ARG_ANYTHING,
 };
 
 /* type of values returned from helper functions */
@@ -92,6 +94,7 @@ enum bpf_return_type {
 struct bpf_func_proto {
 	u64 (*func)(u64 r1, u64 r2, u64 r3, u64 r4, u64 r5);
 	bool gpl_only;
+	bool pkt_access;
 	enum bpf_return_type ret_type;
 	enum bpf_arg_type arg1_type;
 	enum bpf_arg_type arg2_type;
@@ -134,7 +137,10 @@ enum bpf_reg_type {
 	 */
 	PTR_TO_PACKET,
 	PTR_TO_PACKET_END,	 /* skb->data + headlen */
+	PTR_TO_MAP_VALUE_ADJ,
 };
+
+struct bpf_prog;
 
 struct bpf_verifier_ops {
 	/* return eBPF function prototype for verification */
@@ -146,8 +152,11 @@ struct bpf_verifier_ops {
 	bool (*is_valid_access)(int off, int size, enum bpf_access_type type,
 				enum bpf_reg_type *reg_type);
 
-	u32 (*convert_ctx_access)(int dst_reg, int src_reg, int ctx_off,
-				  struct bpf_insn *insn);
+	int (*gen_prologue)(struct bpf_insn *insn, bool direct_write,
+			    const struct bpf_prog *prog);
+	u32 (*convert_ctx_access)(enum bpf_access_type type, int dst_reg,
+				  int src_reg, int ctx_off,
+				  struct bpf_insn *insn, struct bpf_prog *prog);
 };
 
 struct bpf_prog_type_list {
@@ -158,11 +167,11 @@ struct bpf_prog_type_list {
 
 void bpf_register_prog_type(struct bpf_prog_type_list *tl);
 
-struct bpf_prog;
-
 struct bpf_prog_aux {
 	atomic_t refcnt;
 	bool is_gpl_compatible;
+	bool writes_pkt_data;
+	u32 max_ctx_offset;
 	enum bpf_prog_type prog_type;
 	struct bpf_verifier_ops *ops;
 	struct bpf_map **used_maps;
