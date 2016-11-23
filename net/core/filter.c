@@ -72,6 +72,10 @@ int sk_filter_trim_cap(struct sock *sk, struct sk_buff *skb, unsigned int cap)
 	if (skb_pfmemalloc(skb) && !sock_flag(sk, SOCK_MEMALLOC))
 		return -ENOMEM;
 
+	err = BPF_CGROUP_RUN_PROG_INET_INGRESS(sk, skb);
+	if (err)
+		return err;
+
 	err = security_sock_rcv_skb(sk, skb);
 	if (err)
 		return err;
@@ -1172,9 +1176,60 @@ int sk_attach_bpf(u32 ufd, struct sock *sk)
 	return 0;
 }
 
-/* allow socket filters to call
- * bpf_map_lookup_elem(), bpf_map_update_elem(), bpf_map_delete_elem()
- */
+static u64 bpf_skb_load_bytes(u64 ctx, u64 off, u64 dst, u64 size, u64 unused)
+{
+	const struct sk_buff *skb = (const void *)(unsigned long)ctx;
+	void *to = (void *)(unsigned long)dst;
+	unsigned int len = size;
+
+	if (off > 0xffff || skb_copy_bits(skb, off, to, len)) {
+		memset(to, 0, len);
+		return -EFAULT;
+	}
+	return 0;
+}
+
+static const struct bpf_func_proto bpf_skb_load_bytes_proto = {
+	.func		= bpf_skb_load_bytes,
+	.ret_type	= RET_INTEGER,
+	.arg1_type	= ARG_PTR_TO_CTX,
+	.arg2_type	= ARG_ANYTHING,
+	.arg3_type	= ARG_PTR_TO_STACK,
+	.arg4_type	= ARG_CONST_STACK_WRITE_SIZE,
+};
+
+static u64 bpf_get_socket_uid(u64 ctx, u64 r2, u64 r3, u64 r4, u64 r5)
+{
+	const struct sk_buff *skb = (const void *)(unsigned long)ctx;
+	struct sock *sk = skb->sk;
+	struct net *net;
+
+	if (!sk || !sk_fullsock(sk))
+		return overflowuid;
+	net = sock_net(sk);
+	return from_kuid_munged(net->user_ns, sock_net_uid(net, sk));
+}
+
+static const struct bpf_func_proto bpf_get_socket_uid_proto = {
+	.func		= bpf_get_socket_uid,
+	.ret_type	= RET_INTEGER,
+	.arg1_type	= ARG_PTR_TO_CTX,
+};
+
+static u64 bpf_get_socket_cookie(u64 ctx, u64 r2, u64 r3, u64 r4, u64 r5)
+{
+	const struct sk_buff *skb = (const void *)(unsigned long)ctx;
+	struct sock *sk = skb->sk;
+
+	return sk && sk_fullsock(sk) ? sock_gen_cookie(sk) : 0;
+}
+
+static const struct bpf_func_proto bpf_get_socket_cookie_proto = {
+	.func		= bpf_get_socket_cookie,
+	.ret_type	= RET_INTEGER,
+	.arg1_type	= ARG_PTR_TO_CTX,
+};
+
 static const struct bpf_func_proto *sock_filter_func_proto(enum bpf_func_id func_id)
 {
 	switch (func_id) {
@@ -1184,6 +1239,12 @@ static const struct bpf_func_proto *sock_filter_func_proto(enum bpf_func_id func
 		return &bpf_map_update_elem_proto;
 	case BPF_FUNC_map_delete_elem:
 		return &bpf_map_delete_elem_proto;
+	case BPF_FUNC_skb_load_bytes:
+		return &bpf_skb_load_bytes_proto;
+	case BPF_FUNC_get_socket_uid:
+		return &bpf_get_socket_uid_proto;
+	case BPF_FUNC_get_socket_cookie:
+		return &bpf_get_socket_cookie_proto;
 	default:
 		return NULL;
 	}
@@ -1304,11 +1365,21 @@ static struct bpf_prog_type_list sched_act_type __read_mostly = {
 	.type = BPF_PROG_TYPE_SCHED_ACT,
 };
 
+#ifdef CONFIG_CGROUP_BPF
+static struct bpf_prog_type_list cg_skb_type __read_mostly = {
+	.ops = &sock_filter_ops,
+	.type = BPF_PROG_TYPE_CGROUP_SKB,
+};
+#endif
+
 static int __init register_sock_filter_ops(void)
 {
 	bpf_register_prog_type(&tl);
 	bpf_register_prog_type(&sched_cls_type);
 	bpf_register_prog_type(&sched_act_type);
+#ifdef CONFIG_CGROUP_BPF
+	bpf_register_prog_type(&cg_skb_type);
+#endif
 	return 0;
 }
 late_initcall(register_sock_filter_ops);

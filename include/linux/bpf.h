@@ -10,6 +10,7 @@
 #include <uapi/linux/bpf.h>
 #include <linux/workqueue.h>
 #include <linux/file.h>
+#include <linux/err.h>
 
 struct bpf_map;
 
@@ -62,6 +63,8 @@ enum bpf_arg_type {
 	 */
 	ARG_PTR_TO_STACK,	/* any pointer to eBPF program stack */
 	ARG_CONST_STACK_SIZE,	/* number of bytes accessed from stack */
+	ARG_PTR_TO_CTX,
+	ARG_CONST_STACK_WRITE_SIZE,
 };
 
 /* type of values returned from helper functions */
@@ -128,6 +131,7 @@ struct bpf_prog_aux {
 	struct bpf_map **used_maps;
 	u32 used_map_cnt;
 	struct bpf_prog *prog;
+	struct rcu_head rcu;
 	struct work_struct work;
 };
 

@@ -22,6 +22,7 @@
 #include <linux/seq_file.h>
 #include <linux/kernfs.h>
 #include <linux/wait.h>
+#include <linux/bpf-cgroup.h>
 
 #ifdef CONFIG_CGROUPS
 
@@ -192,6 +193,7 @@ struct cgroup {
 	struct cgroup_subsys_state __rcu *subsys[CGROUP_SUBSYS_COUNT];
 
 	struct cgroup_root *root;
+	struct cgroup_bpf bpf;
 
 	/*
 	 * List of cgrp_cset_links pointing at css_sets with tasks in this
@@ -228,6 +230,7 @@ struct cgroup {
 	/* For css percpu_ref killing and RCU-protected deletion */
 	struct rcu_head rcu_head;
 	struct work_struct destroy_work;
+	struct work_struct release_work;
 
 	/* used to wait for offlining of csses */
 	wait_queue_head_t offline_waitq;
@@ -529,6 +532,13 @@ struct cftype {
 };
 
 extern struct cgroup_root cgrp_dfl_root;
+
+#ifdef CONFIG_CGROUP_BPF
+struct cgroup *cgroup_get_from_fd(unsigned int fd);
+void cgroup_put(struct cgroup *cgrp);
+struct cgroup *cgroup_sk_alloc(void);
+void cgroup_sk_clone(struct cgroup *cgrp);
+#endif
 
 static inline bool cgroup_on_dfl(const struct cgroup *cgrp)
 {

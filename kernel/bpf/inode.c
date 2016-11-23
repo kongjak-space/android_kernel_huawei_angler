@@ -345,7 +345,7 @@ struct bpf_prog *bpf_prog_get_type_path(const char *path,
 
 	if (IS_ERR(prog))
 		return prog;
-	if (obj_type != BPF_TYPE_PROG || prog->type != type) {
+	if (obj_type != BPF_TYPE_PROG || prog->aux->prog_type != type) {
 		bpf_any_put(prog, obj_type);
 		return ERR_PTR(-EINVAL);
 	}

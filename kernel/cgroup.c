@@ -57,6 +57,7 @@
 #include <linux/delay.h>
 
 #include <linux/atomic.h>
+#include <linux/file.h>
 
 /*
  * pidlists linger the following amount before being destroyed.  The goal
@@ -183,7 +184,9 @@ static struct file_system_type cgroup2_fs_type;
 static struct cftype cgroup_dfl_base_files[];
 static struct cftype cgroup_legacy_base_files[];
 
+#ifndef CONFIG_CGROUP_BPF
 static void cgroup_put(struct cgroup *cgrp);
+#endif
 static int rebind_subsystems(struct cgroup_root *dst_root,
 			     unsigned long ss_mask);
 static void cgroup_destroy_css_killed(struct cgroup *cgrp);
@@ -407,6 +410,7 @@ struct cgrp_cset_link {
  */
 static struct css_set init_css_set = {
 	.refcount		= ATOMIC_INIT(1),
+	.dfl_cgrp		= &cgrp_dfl_root.cgrp,
 	.cgrp_links		= LIST_HEAD_INIT(init_css_set.cgrp_links),
 	.tasks			= LIST_HEAD_INIT(init_css_set.tasks),
 	.mg_tasks		= LIST_HEAD_INIT(init_css_set.mg_tasks),
@@ -1014,6 +1018,7 @@ static void cgroup_free_fn(struct work_struct *work)
 
 	atomic_dec(&cgrp->root->nr_cgrps);
 	cgroup_pidlist_destroy_all(cgrp);
+	cgroup_bpf_put(cgrp);
 
 	if (cgrp->parent) {
 		/*
@@ -1048,26 +1053,100 @@ static void cgroup_get(struct cgroup *cgrp)
 	atomic_inc(&cgrp->refcnt);
 }
 
-static void cgroup_put(struct cgroup *cgrp)
+static void cgroup_free_work(struct work_struct *work);
+
+#ifndef CONFIG_CGROUP_BPF
+static
+#endif
+void cgroup_put(struct cgroup *cgrp)
 {
 	if (!atomic_dec_and_test(&cgrp->refcnt))
 		return;
 	if (WARN_ON_ONCE(cgrp->parent && !cgroup_is_dead(cgrp)))
 		return;
 
-	/*
-	 * XXX: cgrp->id is only used to look up css's.  As cgroup and
-	 * css's lifetimes will be decoupled, it should be made
-	 * per-subsystem and moved to css->id so that lookups are
-	 * successful until the target css is released.
-	 */
+	/* The last reference may be dropped with cgroup_mutex held or in softirq. */
+	INIT_WORK(&cgrp->release_work, cgroup_free_work);
+	queue_work(cgroup_destroy_wq, &cgrp->release_work);
+}
+
+static void cgroup_free_work(struct work_struct *work)
+{
+	struct cgroup *cgrp = container_of(work, struct cgroup, release_work);
+
 	mutex_lock(&cgroup_mutex);
 	idr_remove(&cgrp->root->cgroup_idr, cgrp->id);
 	mutex_unlock(&cgroup_mutex);
 	cgrp->id = -1;
-
 	call_rcu(&cgrp->rcu_head, cgroup_free_rcu);
 }
+
+#ifdef CONFIG_CGROUP_BPF
+struct cgroup *cgroup_sk_alloc(void)
+{
+	struct cgroup *cgrp;
+
+	rcu_read_lock();
+	do {
+		cgrp = task_css_set(current)->dfl_cgrp;
+	} while (!atomic_inc_not_zero(&cgrp->refcnt));
+	rcu_read_unlock();
+
+	return cgrp;
+}
+
+void cgroup_sk_clone(struct cgroup *cgrp)
+{
+	atomic_inc(&cgrp->refcnt);
+}
+
+struct cgroup *cgroup_get_from_fd(unsigned int fd)
+{
+	struct cgroup *cgrp = ERR_PTR(-EBADF);
+	struct fd f = fdget(fd);
+	struct dentry *dentry;
+	struct kernfs_node *kn;
+
+	if (!f.file)
+		return cgrp;
+
+	dentry = f.file->f_path.dentry;
+	kn = kernfs_node_from_dentry(dentry);
+	cgrp = ERR_PTR(-EINVAL);
+	if (dentry->d_sb->s_type == &cgroup2_fs_type && kn &&
+	    kernfs_type(kn) == KERNFS_DIR) {
+		struct cgroup *candidate;
+
+		mutex_lock(&cgroup_mutex);
+		rcu_read_lock();
+		candidate = rcu_dereference(kn->priv);
+		if (candidate && !cgroup_is_dead(candidate)) {
+			cgroup_get(candidate);
+			cgrp = candidate;
+		} else {
+			cgrp = ERR_PTR(-ENOENT);
+		}
+		rcu_read_unlock();
+		mutex_unlock(&cgroup_mutex);
+	}
+	fdput(f);
+	return cgrp;
+}
+
+int cgroup_bpf_update(struct cgroup *cgrp, struct bpf_prog *prog,
+		      enum bpf_attach_type type)
+{
+	int ret = -ENOENT;
+
+	mutex_lock(&cgroup_mutex);
+	if (!cgroup_is_dead(cgrp) && (prog || cgrp->bpf.prog[type])) {
+		__cgroup_bpf_update(cgrp, cgrp->parent, prog, type);
+		ret = 0;
+	}
+	mutex_unlock(&cgroup_mutex);
+	return ret;
+}
+#endif
 
 static void cgroup_rm_file(struct cgroup *cgrp, const struct cftype *cft)
 {
@@ -4399,6 +4478,8 @@ static long cgroup_create(struct cgroup *parent, const char *name,
 	list_add_tail_rcu(&cgrp->sibling, &cgrp->parent->children);
 	atomic_inc(&root->nr_cgrps);
 	cgroup_get(parent);
+	if (cgroup_on_dfl(cgrp))
+		cgroup_bpf_inherit(cgrp, parent);
 
 	/*
 	 * @cgrp is now fully operational.  If something fails after this

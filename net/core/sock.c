@@ -982,6 +982,23 @@ void cred_to_ucred(struct pid *pid, const struct cred *cred,
 }
 EXPORT_SYMBOL_GPL(cred_to_ucred);
 
+u64 sock_gen_cookie(struct sock *sk)
+{
+	static atomic64_t cookie_gen = ATOMIC64_INIT(0);
+	u64 cookie = atomic64_read(&sk->sk_cookie);
+
+	while (!cookie) {
+		u64 next = atomic64_inc_return(&cookie_gen);
+
+		if (!next)
+			continue;
+		cookie = atomic64_cmpxchg(&sk->sk_cookie, 0, next);
+		if (!cookie)
+			return next;
+	}
+	return cookie;
+}
+
 int sock_getsockopt(struct socket *sock, int level, int optname,
 		    char __user *optval, int __user *optlen)
 {
@@ -991,6 +1008,7 @@ int sock_getsockopt(struct socket *sock, int level, int optname,
 		int val;
 		struct linger ling;
 		struct timeval tm;
+		u64 cookie;
 	} v;
 
 	int lv = sizeof(int);
@@ -1004,6 +1022,13 @@ int sock_getsockopt(struct socket *sock, int level, int optname,
 	memset(&v, 0, sizeof(v));
 
 	switch (optname) {
+	case SO_COOKIE:
+		if (len < sizeof(v.cookie))
+			return -EINVAL;
+		v.cookie = sock_gen_cookie(sk);
+		lv = sizeof(v.cookie);
+		break;
+
 	case SO_DEBUG:
 		v.val = sock_flag(sk, SOCK_DBG);
 		break;
@@ -1387,6 +1412,9 @@ struct sock *sk_alloc(struct net *net, int family, gfp_t priority,
 		sock_lock_init(sk);
 		sock_net_set(sk, get_net(net));
 		atomic_set(&sk->sk_wmem_alloc, 1);
+#ifdef CONFIG_CGROUP_BPF
+		sk->sk_bpf_cgroup = cgroup_sk_alloc();
+#endif
 
 		sock_update_classid(sk);
 		sock_update_netprioidx(sk);
@@ -1424,6 +1452,9 @@ static void __sk_free(struct sock *sk)
 	if (sk->sk_peer_cred)
 		put_cred(sk->sk_peer_cred);
 	put_pid(sk->sk_peer_pid);
+#ifdef CONFIG_CGROUP_BPF
+	cgroup_put(sk->sk_bpf_cgroup);
+#endif
 	put_net(sock_net(sk));
 	sk_prot_free(sk->sk_prot_creator, sk);
 }
@@ -1483,6 +1514,10 @@ struct sock *sk_clone_lock(const struct sock *sk, const gfp_t priority)
 		struct sk_filter *filter;
 
 		sock_copy(newsk, sk);
+		atomic64_set(&newsk->sk_cookie, 0);
+#ifdef CONFIG_CGROUP_BPF
+		cgroup_sk_clone(newsk->sk_bpf_cgroup);
+#endif
 
 		newsk->sk_prot_creator = sk->sk_prot;
 

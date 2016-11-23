@@ -731,7 +731,7 @@ static int check_stack_boundary(struct verifier_env *env,
 		return -EACCES;
 
 	off = regs[regno].imm;
-	if (off >= 0 || off < -MAX_BPF_STACK || off + access_size > 0 ||
+	if (off >= 0 || off < -MAX_BPF_STACK || access_size > -off ||
 	    access_size <= 0) {
 		verbose("invalid stack type R%d off=%d access_size=%d\n",
 			regno, off, access_size);
@@ -745,6 +745,28 @@ static int check_stack_boundary(struct verifier_env *env,
 			return -EACCES;
 		}
 	}
+	return 0;
+}
+
+static int check_helper_stack_write(struct verifier_env *env, u32 regno,
+				    u64 size)
+{
+	struct verifier_state *state = &env->cur_state;
+	struct reg_state *reg = &state->regs[regno];
+	int off = reg->imm;
+	int i;
+
+	if (reg->type != PTR_TO_STACK || off >= 0 || off < -MAX_BPF_STACK ||
+	    !size || size > -off)
+		return -EACCES;
+
+	for (i = 0; i < size; i++)
+		if (state->stack_slot_type[MAX_BPF_STACK + off + i] == STACK_SPILL)
+			return -EACCES;
+
+	for (i = 0; i < size; i++)
+		state->stack_slot_type[MAX_BPF_STACK + off + i] = STACK_MISC;
+
 	return 0;
 }
 
@@ -766,8 +788,11 @@ static int check_func_arg(struct verifier_env *env, u32 regno,
 	if (arg_type == ARG_PTR_TO_STACK || arg_type == ARG_PTR_TO_MAP_KEY ||
 	    arg_type == ARG_PTR_TO_MAP_VALUE) {
 		expected_type = PTR_TO_STACK;
-	} else if (arg_type == ARG_CONST_STACK_SIZE) {
+	} else if (arg_type == ARG_CONST_STACK_SIZE ||
+		   arg_type == ARG_CONST_STACK_WRITE_SIZE) {
 		expected_type = CONST_IMM;
+	} else if (arg_type == ARG_PTR_TO_CTX) {
+		expected_type = PTR_TO_CTX;
 	} else if (arg_type == ARG_CONST_MAP_PTR) {
 		expected_type = CONST_PTR_TO_MAP;
 	} else {
@@ -823,6 +848,10 @@ static int check_func_arg(struct verifier_env *env, u32 regno,
 			return -EACCES;
 		}
 		err = check_stack_boundary(env, regno - 1, reg->imm);
+	} else if (arg_type == ARG_CONST_STACK_WRITE_SIZE) {
+		if (regno <= BPF_REG_1)
+			return -EACCES;
+		err = check_helper_stack_write(env, regno - 1, reg->imm);
 	}
 
 	return err;

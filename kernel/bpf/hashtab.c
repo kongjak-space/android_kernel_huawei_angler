@@ -154,6 +154,10 @@ static int htab_map_get_next_key(struct bpf_map *map, void *key, void *next_key)
 	WARN_ON_ONCE(!rcu_read_lock_held());
 
 	key_size = map->key_size;
+	if (!key) {
+		i = 0;
+		goto find_first_elem;
+	}
 
 	hash = htab_map_hash(key, key_size);
 

@@ -397,8 +397,12 @@ struct sock {
 #endif
 	__u32			sk_mark;
 	kuid_t			sk_uid;
+	atomic64_t		sk_cookie;
 	u32			sk_classid;
 	struct cg_proto		*sk_cgrp;
+#ifdef CONFIG_CGROUP_BPF
+	struct cgroup		*sk_bpf_cgroup;
+#endif
 	void			(*sk_state_change)(struct sock *sk);
 	void			(*sk_data_ready)(struct sock *sk, int bytes);
 	void			(*sk_write_space)(struct sock *sk);
@@ -2254,6 +2258,8 @@ static inline bool sk_fullsock(const struct sock *sk)
 {
 	return (1 << sk->sk_state) & ~(TCPF_TIME_WAIT);
 }
+
+u64 sock_gen_cookie(struct sock *sk);
 
 extern void sock_enable_timestamp(struct sock *sk, int flag);
 extern int sock_get_timestamp(struct sock *, struct timeval __user *);

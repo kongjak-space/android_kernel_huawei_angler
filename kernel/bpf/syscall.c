@@ -16,6 +16,7 @@
 #include <linux/file.h>
 #include <linux/license.h>
 #include <linux/filter.h>
+#include <linux/cgroup.h>
 
 static LIST_HEAD(bpf_map_types);
 
@@ -361,7 +362,7 @@ static int map_get_next_key(union bpf_attr *attr)
 	void __user *unext_key = u64_to_ptr(attr->next_key);
 	struct fd f;
 	struct bpf_map *map;
-	void *key, *next_key;
+	void *key = NULL, *next_key;
 	int err;
 
 	if (CHECK_ATTR(BPF_MAP_GET_NEXT_KEY))
@@ -377,14 +378,16 @@ static int map_get_next_key(union bpf_attr *attr)
 		goto err_put;
 	}
 
-	err = -ENOMEM;
-	key = kmalloc(map->key_size, GFP_USER);
-	if (!key)
-		goto err_put;
+	if (ukey) {
+		err = -ENOMEM;
+		key = kmalloc(map->key_size, GFP_USER);
+		if (!key)
+			goto err_put;
 
-	err = -EFAULT;
-	if (copy_from_user(key, ukey, map->key_size) != 0)
-		goto free_key;
+		err = -EFAULT;
+		if (copy_from_user(key, ukey, map->key_size) != 0)
+			goto free_key;
+	}
 
 	err = -ENOMEM;
 	next_key = kmalloc(map->key_size, GFP_USER);
@@ -478,13 +481,22 @@ static void free_used_maps(struct bpf_prog_aux *aux)
 	kfree(aux->used_maps);
 }
 
+static void bpf_prog_free_rcu(struct rcu_head *rcu)
+{
+	struct bpf_prog_aux *aux = container_of(rcu, struct bpf_prog_aux, rcu);
+
+	free_used_maps(aux);
+	bpf_prog_free(aux->prog);
+}
+
 void bpf_prog_put(struct bpf_prog *prog)
 {
 	if (atomic_dec_and_test(&prog->aux->refcnt)) {
-		free_used_maps(prog->aux);
-		bpf_prog_free(prog);
+		prog->aux->prog = prog;
+		call_rcu(&prog->aux->rcu, bpf_prog_free_rcu);
 	}
 }
+EXPORT_SYMBOL_GPL(bpf_prog_put);
 
 static int bpf_prog_release(struct inode *inode, struct file *filp)
 {
@@ -547,7 +559,7 @@ struct bpf_prog *bpf_prog_get_type(u32 ufd, enum bpf_prog_type type)
 {
 	struct bpf_prog *prog = bpf_prog_get(ufd);
 
-	if (!IS_ERR(prog) && prog->type != type) {
+	if (!IS_ERR(prog) && prog->aux->prog_type != type) {
 		bpf_prog_put(prog);
 		return ERR_PTR(-EINVAL);
 	}
@@ -556,7 +568,7 @@ struct bpf_prog *bpf_prog_get_type(u32 ufd, enum bpf_prog_type type)
 EXPORT_SYMBOL_GPL(bpf_prog_get_type);
 
 /* last field in 'union bpf_attr' used by this command */
-#define	BPF_PROG_LOAD_LAST_FIELD log_buf
+#define	BPF_PROG_LOAD_LAST_FIELD kern_version
 
 static int bpf_prog_load(union bpf_attr *attr)
 {
@@ -647,6 +659,42 @@ static int bpf_obj_get(const union bpf_attr *attr)
 	return bpf_obj_get_user(u64_to_ptr(attr->pathname), attr->file_flags);
 }
 
+#ifdef CONFIG_CGROUP_BPF
+#define BPF_PROG_ATTACH_LAST_FIELD attach_type
+
+static int bpf_prog_attach(const union bpf_attr *attr, bool attach)
+{
+	struct bpf_prog *prog = NULL;
+	struct cgroup *cgrp;
+	int ret;
+
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+	if (CHECK_ATTR(BPF_PROG_ATTACH) ||
+	    attr->attach_type >= MAX_BPF_ATTACH_TYPE ||
+	    (!attach && attr->attach_bpf_fd))
+		return -EINVAL;
+
+	if (attach) {
+		prog = bpf_prog_get_type(attr->attach_bpf_fd,
+					 BPF_PROG_TYPE_CGROUP_SKB);
+		if (IS_ERR(prog))
+			return PTR_ERR(prog);
+	}
+
+	cgrp = cgroup_get_from_fd(attr->target_fd);
+	if (IS_ERR(cgrp)) {
+		ret = PTR_ERR(cgrp);
+	} else {
+		ret = cgroup_bpf_update(cgrp, prog, attr->attach_type);
+		cgroup_put(cgrp);
+	}
+	if (ret && prog)
+		bpf_prog_put(prog);
+	return ret;
+}
+#endif
+
 SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, size)
 {
 	union bpf_attr attr = {};
@@ -717,6 +765,12 @@ SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, siz
 	case BPF_OBJ_GET:
 		err = bpf_obj_get(&attr);
 		break;
+#ifdef CONFIG_CGROUP_BPF
+	case BPF_PROG_ATTACH:
+	case BPF_PROG_DETACH:
+		err = bpf_prog_attach(&attr, cmd == BPF_PROG_ATTACH);
+		break;
+#endif
 	default:
 		err = -EINVAL;
 		break;
