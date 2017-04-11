@@ -155,13 +155,16 @@ int __cgroup_bpf_run_filter(struct sock *sk,
 		cgrp = cgrp->parent;
 	prog = rcu_dereference(cgrp->bpf.effective[type]);
 	if (prog) {
+		struct sock *saved_sk = skb->sk;
 		int offset = skb->data - skb_network_header(skb);
 
 		if (offset < 0 || offset > skb_headroom(skb)) {
 			ret = -EPERM;
 		} else {
 			__skb_push(skb, offset);
+			skb->sk = sk;
 			ret = BPF_PROG_RUN(prog, skb) == 1 ? 0 : -EPERM;
+			skb->sk = saved_sk;
 			__skb_pull(skb, offset);
 		}
 	}
