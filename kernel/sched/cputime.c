@@ -131,6 +131,9 @@ static inline void task_group_account_field(struct task_struct *p, int index,
 	__get_cpu_var(kernel_cpustat).cpustat[index] += tmp;
 
 	cpuacct_account_field(p, index, tmp);
+#ifdef CONFIG_CGROUPS
+	cgroup_account_cputime_field(p, index, tmp);
+#endif
 }
 
 /*
@@ -646,6 +649,19 @@ void thread_group_cputime_adjusted(struct task_struct *p, cputime_t *ut, cputime
 	cputime_adjust(&cputime, &p->signal->prev_cputime, ut, st);
 }
 #endif /* !CONFIG_VIRT_CPU_ACCOUNTING_NATIVE */
+
+#ifdef CONFIG_CGROUPS
+void cgroup_adjust_cputime(struct task_cputime *curr, struct cputime *prev,
+			   cputime_t *utime, cputime_t *stime)
+{
+#ifdef CONFIG_VIRT_CPU_ACCOUNTING_NATIVE
+	*utime = curr->utime;
+	*stime = curr->stime;
+#else
+	cputime_adjust(curr, prev, utime, stime);
+#endif
+}
+#endif
 
 #ifdef CONFIG_VIRT_CPU_ACCOUNTING_GEN
 static unsigned long long vtime_delta(struct task_struct *tsk)

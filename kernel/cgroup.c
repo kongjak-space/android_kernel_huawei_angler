@@ -200,6 +200,9 @@ static int cgroup_addrm_files(struct cgroup_subsys_state *css,
 			      struct cgroup *cgrp, struct cftype cfts[],
 			      bool is_add);
 static void cgroup_pidlist_destroy_all(struct cgroup *cgrp);
+int cgroup_stat_init(struct cgroup *cgrp);
+void cgroup_stat_exit(struct cgroup *cgrp);
+void __init cgroup_stat_boot(void);
 
 /**
  * cgroup_css - obtain a cgroup's css for the specified subsystem
@@ -1027,6 +1030,8 @@ static void cgroup_free_fn(struct work_struct *work)
 	cgroup_bpf_put(cgrp);
 
 	if (cgrp->parent) {
+		if (cgroup_on_dfl(cgrp))
+			cgroup_stat_exit(cgrp);
 		/*
 		 * We get a ref to the parent, and put the ref when this
 		 * cgroup is being freed, so it's guaranteed that the
@@ -4179,6 +4184,12 @@ static int cgroup_clone_children_write(struct cgroup_subsys_state *css,
 	return 0;
 }
 
+static int cgroup_stat_show(struct seq_file *seq, void *v)
+{
+	cgroup_stat_show_cputime(seq, "cpu.");
+	return 0;
+}
+
 /* cgroup core interface files for the default hierarchy */
 static struct cftype cgroup_dfl_base_files[] = {
 	{
@@ -4210,6 +4221,10 @@ static struct cftype cgroup_dfl_base_files[] = {
 		.name = "cgroup.events",
 		.flags = CFTYPE_NOT_ON_ROOT,
 		.seq_show = cgroup_events_show,
+	},
+	{
+		.name = "cgroup.stat",
+		.seq_show = cgroup_stat_show,
 	},
 	{ }	/* terminate */
 };
@@ -4478,6 +4493,11 @@ static long cgroup_create(struct cgroup *parent, const char *name,
 	cgrp->parent = parent;
 	cgrp->dummy_css.parent = &parent->dummy_css;
 	cgrp->root = parent->root;
+	if (cgroup_on_dfl(cgrp)) {
+		err = cgroup_stat_init(cgrp);
+		if (err)
+			goto err_free_id;
+	}
 
 	if (notify_on_release(parent))
 		set_bit(CGRP_NOTIFY_ON_RELEASE, &cgrp->flags);
@@ -4489,7 +4509,7 @@ static long cgroup_create(struct cgroup *parent, const char *name,
 	kn = kernfs_create_dir(parent->kn, name, mode, cgrp);
 	if (IS_ERR(kn)) {
 		err = PTR_ERR(kn);
-		goto err_free_id;
+		goto err_stat_exit;
 	}
 	cgrp->kn = kn;
 
@@ -4547,6 +4567,9 @@ static long cgroup_create(struct cgroup *parent, const char *name,
 
 	return 0;
 
+err_stat_exit:
+	if (cgroup_on_dfl(cgrp))
+		cgroup_stat_exit(cgrp);
 err_free_id:
 	idr_remove(&root->cgroup_idr, cgrp->id);
 err_unlock:
@@ -4940,6 +4963,7 @@ int __init cgroup_init(void)
 
 	BUG_ON(cgroup_init_cftypes(NULL, cgroup_dfl_base_files));
 	BUG_ON(cgroup_init_cftypes(NULL, cgroup_legacy_base_files));
+	cgroup_stat_boot();
 
 	mutex_lock(&cgroup_tree_mutex);
 	mutex_lock(&cgroup_mutex);

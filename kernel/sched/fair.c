@@ -720,6 +720,9 @@ static void update_curr(struct cfs_rq *cfs_rq)
 
 		trace_sched_stat_runtime(curtask, delta_exec, curr->vruntime);
 		cpuacct_charge(curtask, delta_exec);
+#ifdef CONFIG_CGROUPS
+		cgroup_account_cputime(curtask, delta_exec);
+#endif
 		account_group_exec_runtime(curtask, delta_exec);
 	}
 

@@ -23,6 +23,7 @@
 #include <linux/kernfs.h>
 #include <linux/wait.h>
 #include <linux/bpf-cgroup.h>
+#include <linux/u64_stats_sync.h>
 
 #ifdef CONFIG_CGROUPS
 
@@ -139,6 +140,19 @@ enum {
 	CGRP_SANE_BEHAVIOR,
 };
 
+struct cgroup_cpu_stat {
+	struct u64_stats_sync sync;
+	struct task_cputime cputime;
+	struct task_cputime last_cputime;
+	struct cgroup *updated_children;
+	struct cgroup *updated_next;
+};
+
+struct cgroup_stat {
+	struct task_cputime cputime;
+	struct cputime prev_cputime;
+};
+
 struct cgroup {
 	unsigned long flags;		/* "unsigned long" so bitops work */
 
@@ -194,6 +208,9 @@ struct cgroup {
 
 	struct cgroup_root *root;
 	struct cgroup_bpf bpf;
+	struct cgroup_cpu_stat __percpu *cpu_stat;
+	struct cgroup_stat pending_stat;
+	struct cgroup_stat stat;
 
 	/*
 	 * List of cgrp_cset_links pointing at css_sets with tasks in this
@@ -627,6 +644,11 @@ int cgroup_add_dfl_cftypes(struct cgroup_subsys *ss, struct cftype *cfts);
 int cgroup_add_legacy_cftypes(struct cgroup_subsys *ss, struct cftype *cfts);
 int cgroup_rm_cftypes(struct cftype *cfts);
 void cgroup_file_notify(struct cgroup_file *cfile);
+void cgroup_stat_show_cputime(struct seq_file *seq, const char *prefix);
+void cgroup_account_cputime(struct task_struct *task, u64 delta_exec);
+void cgroup_account_cputime_field(struct task_struct *task, int index, u64 val);
+void cgroup_adjust_cputime(struct task_cputime *curr, struct cputime *prev,
+			   cputime_t *utime, cputime_t *stime);
 
 bool cgroup_is_descendant(struct cgroup *cgrp, struct cgroup *ancestor);
 

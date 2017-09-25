@@ -95,6 +95,9 @@ static void put_prev_task_stop(struct rq *rq, struct task_struct *prev)
 
 	curr->se.exec_start = rq->clock_task;
 	cpuacct_charge(curr, delta_exec);
+#ifdef CONFIG_CGROUPS
+	cgroup_account_cputime(curr, delta_exec);
+#endif
 }
 
 static void task_tick_stop(struct rq *rq, struct task_struct *curr, int queued)

@@ -944,6 +944,9 @@ static void update_curr_rt(struct rq *rq)
 
 	curr->se.exec_start = rq->clock_task;
 	cpuacct_charge(curr, delta_exec);
+#ifdef CONFIG_CGROUPS
+	cgroup_account_cputime(curr, delta_exec);
+#endif
 
 	sched_rt_avg_update(rq, delta_exec);
 
