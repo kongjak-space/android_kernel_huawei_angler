@@ -543,6 +543,18 @@ struct bpf_prog *bpf_prog_get(u32 ufd)
 	return prog;
 }
 
+struct bpf_prog *bpf_prog_get_type(u32 ufd, enum bpf_prog_type type)
+{
+	struct bpf_prog *prog = bpf_prog_get(ufd);
+
+	if (!IS_ERR(prog) && prog->type != type) {
+		bpf_prog_put(prog);
+		return ERR_PTR(-EINVAL);
+	}
+	return prog;
+}
+EXPORT_SYMBOL_GPL(bpf_prog_get_type);
+
 /* last field in 'union bpf_attr' used by this command */
 #define	BPF_PROG_LOAD_LAST_FIELD log_buf
 

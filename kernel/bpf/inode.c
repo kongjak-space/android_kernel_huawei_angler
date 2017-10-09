@@ -269,7 +269,7 @@ out:
 	return ret;
 }
 
-static void *bpf_obj_do_get(const struct filename *pathname,
+static void *bpf_obj_do_get(const char *pathname,
 			    enum bpf_type *type, int flags)
 {
 	struct inode *inode;
@@ -277,7 +277,7 @@ static void *bpf_obj_do_get(const struct filename *pathname,
 	void *raw;
 	int ret;
 
-	ret = kern_path(pathname->name, LOOKUP_FOLLOW, &path);
+	ret = kern_path(pathname, LOOKUP_FOLLOW, &path);
 	if (ret)
 		return ERR_PTR(ret);
 
@@ -317,7 +317,7 @@ int bpf_obj_get_user(const char __user *pathname, u32 flags)
 	if (IS_ERR(pname))
 		return PTR_ERR(pname);
 
-	raw = bpf_obj_do_get(pname, &type, f_flags);
+	raw = bpf_obj_do_get(pname->name, &type, f_flags);
 	if (IS_ERR(raw)) {
 		ret = PTR_ERR(raw);
 		goto out;
@@ -336,6 +336,22 @@ out:
 	putname(pname);
 	return ret;
 }
+
+struct bpf_prog *bpf_prog_get_type_path(const char *path,
+				       enum bpf_prog_type type)
+{
+	enum bpf_type obj_type;
+	struct bpf_prog *prog = bpf_obj_do_get(path, &obj_type, O_RDWR);
+
+	if (IS_ERR(prog))
+		return prog;
+	if (obj_type != BPF_TYPE_PROG || prog->type != type) {
+		bpf_any_put(prog, obj_type);
+		return ERR_PTR(-EINVAL);
+	}
+	return prog;
+}
+EXPORT_SYMBOL_GPL(bpf_prog_get_type_path);
 
 static void bpf_evict_inode(struct inode *inode)
 {
