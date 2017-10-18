@@ -74,7 +74,7 @@ static int bpf_map_release(struct inode *inode, struct file *filp)
 	return 0;
 }
 
-static const struct file_operations bpf_map_fops = {
+const struct file_operations bpf_map_fops = {
 	.release = bpf_map_release,
 };
 
@@ -118,6 +118,9 @@ static int map_create(union bpf_attr *attr)
 	struct bpf_map *map;
 	int f_flags;
 	int err;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
 
 	err = CHECK_ATTR(BPF_MAP_CREATE);
 	if (err)
@@ -520,7 +523,7 @@ static int bpf_prog_release(struct inode *inode, struct file *filp)
 	return 0;
 }
 
-static const struct file_operations bpf_prog_fops = {
+const struct file_operations bpf_prog_fops = {
         .release = bpf_prog_release,
 };
 
@@ -597,6 +600,9 @@ static int bpf_prog_load(union bpf_attr *attr)
 	char license[128];
 	bool is_gpl;
 
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
 	if (CHECK_ATTR(BPF_PROG_LOAD))
 		return -EINVAL;
 
@@ -670,6 +676,9 @@ free_prog:
 
 static int bpf_obj_pin(const union bpf_attr *attr)
 {
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
 	if (CHECK_ATTR(BPF_OBJ) || attr->file_flags)
 		return -EINVAL;
 
@@ -724,13 +733,6 @@ SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, siz
 {
 	union bpf_attr attr = {};
 	int err;
-
-	/* the syscall is limited to root temporarily. This restriction will be
-	 * lifted when security audit is clean. Note that eBPF+tracing must have
-	 * this restriction, since it may pass kernel data to user space
-	 */
-	if (!capable(CAP_SYS_ADMIN))
-		return -EPERM;
 
 	if (!access_ok(VERIFY_READ, uattr, 1))
 		return -EFAULT;

@@ -142,6 +142,8 @@ struct bpf_prog_aux {
 };
 
 #ifdef CONFIG_BPF_SYSCALL
+extern const struct file_operations bpf_map_fops;
+extern const struct file_operations bpf_prog_fops;
 void bpf_prog_put(struct bpf_prog *prog);
 struct bpf_prog *bpf_prog_inc(struct bpf_prog *prog);
 struct bpf_map *bpf_map_get(u32 ufd);
