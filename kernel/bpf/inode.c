@@ -290,6 +290,11 @@ static void *bpf_obj_do_get(const char *pathname,
 	if (ret)
 		goto out;
 
+	if (*type == BPF_TYPE_PROG) {
+		ret = security_bpf_prog(inode->i_private);
+		if (ret)
+			goto out;
+	}
 	raw = bpf_any_get(inode->i_private, *type);
 	if (!IS_ERR(raw))
 		touch_atime(&path);

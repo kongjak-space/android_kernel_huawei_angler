@@ -35,6 +35,9 @@ struct bpf_map {
 	u32 max_entries;
 	struct bpf_map_ops *ops;
 	struct work_struct work;
+#ifdef CONFIG_SECURITY
+	void *security;
+#endif
 };
 
 struct bpf_map_type_list {
@@ -133,6 +136,9 @@ struct bpf_prog_aux {
 	struct bpf_prog *prog;
 	struct rcu_head rcu;
 	struct work_struct work;
+#ifdef CONFIG_SECURITY
+	void *security;
+#endif
 };
 
 #ifdef CONFIG_BPF_SYSCALL

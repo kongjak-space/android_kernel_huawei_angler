@@ -17,6 +17,7 @@
 #include <linux/license.h>
 #include <linux/filter.h>
 #include <linux/cgroup.h>
+#include <linux/security.h>
 
 static LIST_HEAD(bpf_map_types);
 
@@ -49,6 +50,7 @@ static void bpf_map_free_deferred(struct work_struct *work)
 {
 	struct bpf_map *map = container_of(work, struct bpf_map, work);
 
+	security_bpf_map_free(map);
 	/* implementation dependent freeing */
 	map->ops->map_free(map);
 }
@@ -78,6 +80,11 @@ static const struct file_operations bpf_map_fops = {
 
 int bpf_map_new_fd(struct bpf_map *map, int flags)
 {
+	int ret = security_bpf_map(map, OPEN_FMODE(flags));
+
+	if (ret)
+		return ret;
+
 	return anon_inode_getfd("bpf-map", &bpf_map_fops, map,
 				flags | O_CLOEXEC);
 }
@@ -126,14 +133,20 @@ static int map_create(union bpf_attr *attr)
 		return PTR_ERR(map);
 
 	atomic_set(&map->refcnt, 1);
+	err = security_bpf_map_alloc(map);
+	if (err)
+		goto free_map;
 
 	err = bpf_map_new_fd(map, f_flags);
 
 	if (err < 0)
 		/* failed to allocate fd */
-		goto free_map;
+		goto free_map_security;
 
 	return err;
+
+free_map_security:
+	security_bpf_map_free(map);
 
 free_map:
 	map->ops->map_free(map);
@@ -486,6 +499,7 @@ static void bpf_prog_free_rcu(struct rcu_head *rcu)
 	struct bpf_prog_aux *aux = container_of(rcu, struct bpf_prog_aux, rcu);
 
 	free_used_maps(aux);
+	security_bpf_prog_free(aux);
 	bpf_prog_free(aux->prog);
 }
 
@@ -512,6 +526,11 @@ static const struct file_operations bpf_prog_fops = {
 
 int bpf_prog_new_fd(struct bpf_prog *prog)
 {
+	int ret = security_bpf_prog(prog);
+
+	if (ret)
+		return ret;
+
 	return anon_inode_getfd("bpf-prog", &bpf_prog_fops, prog,
 				O_RDWR | O_CLOEXEC);
 }
@@ -597,6 +616,11 @@ static int bpf_prog_load(union bpf_attr *attr)
 	prog = bpf_prog_alloc(bpf_prog_size(attr->insn_cnt), GFP_USER);
 	if (!prog)
 		return -ENOMEM;
+	err = security_bpf_prog_alloc(prog->aux);
+	if (err) {
+		bpf_prog_free(prog);
+		return err;
+	}
 
 	prog->len = attr->insn_cnt;
 
@@ -637,6 +661,7 @@ static int bpf_prog_load(union bpf_attr *attr)
 free_used_maps:
 	free_used_maps(prog->aux);
 free_prog:
+	security_bpf_prog_free(prog->aux);
 	bpf_prog_free(prog);
 	return err;
 }
@@ -739,6 +764,10 @@ SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, siz
 	/* copy attributes from user space, may be less than sizeof(bpf_attr) */
 	if (copy_from_user(&attr, uattr, size) != 0)
 		return -EFAULT;
+
+	err = security_bpf(cmd, &attr, size);
+	if (err)
+		return err;
 
 	switch (cmd) {
 	case BPF_MAP_CREATE:
