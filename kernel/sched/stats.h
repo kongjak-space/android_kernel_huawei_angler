@@ -1,4 +1,6 @@
 
+#include <linux/cpufreq_times.h>
+
 #ifdef CONFIG_SCHEDSTATS
 
 /*
@@ -221,6 +223,9 @@ static inline void account_group_exec_runtime(struct task_struct *tsk,
 					      unsigned long long ns)
 {
 	struct thread_group_cputimer *cputimer = &tsk->signal->cputimer;
+
+	/* Sample scheduler runtime, not unadjusted tick-based CPU time. */
+	cpufreq_acct_update_time(tsk, ns);
 
 	if (!cputimer->running)
 		return;

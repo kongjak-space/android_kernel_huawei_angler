@@ -31,6 +31,7 @@
 #include <linux/nsproxy.h>
 #include <linux/capability.h>
 #include <linux/cpu.h>
+#include <linux/cpufreq_times.h>
 #include <linux/cgroup.h>
 #include <linux/security.h>
 #include <linux/hugetlb.h>
@@ -210,6 +211,7 @@ static void account_kernel_stack(struct thread_info *ti, int account)
 
 void free_task(struct task_struct *tsk)
 {
+	cpufreq_task_times_exit(tsk);
 	account_kernel_stack(tsk->stack, -1);
 	arch_release_thread_info(tsk->stack);
 	free_thread_info(tsk->stack);
@@ -339,6 +341,11 @@ static struct task_struct *dup_task_struct(struct task_struct *orig)
 	err = arch_dup_task_struct(tsk, orig);
 	if (err)
 		goto free_ti;
+
+#ifdef CONFIG_CPU_FREQ_TIMES
+	tsk->time_in_state = NULL;
+	tsk->freq_max_state = 0;
+#endif
 
 	tsk->stack = ti;
 #ifdef CONFIG_SECCOMP
@@ -1519,6 +1526,11 @@ static struct task_struct *copy_process(unsigned long clone_flags,
 
 	/* Need tasklist lock for parent etc handling! */
 	write_lock_irq(&tasklist_lock);
+	retval = cpufreq_task_times_alloc(p);
+	if (retval) {
+		write_unlock_irq(&tasklist_lock);
+		goto bad_fork_free_pid;
+	}
 
 	/* CLONE_PARENT re-uses the old parent */
 	if (clone_flags & (CLONE_PARENT|CLONE_THREAD)) {

@@ -11,6 +11,7 @@
 
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
+#include <linux/cpufreq_times.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
@@ -584,6 +585,17 @@ static int cpufreq_stat_notifier_policy(struct notifier_block *nb,
 		return 0;
 	}
 
+	if (val == CPUFREQ_REMOVE_POLICY)
+		cpufreq_times_remove_policy(policy);
+	else if (val == CPUFREQ_CREATE_POLICY) {
+		ret = cpufreq_times_create_policy(policy);
+		if (ret) {
+			pr_err("Cannot create CPU%u frequency accounting: %d\n",
+			       cpu, ret);
+			return ret;
+		}
+	}
+
 	table = cpufreq_frequency_get_table(cpu);
 	if (!table)
 		return 0;
@@ -625,6 +637,13 @@ static void cpufreq_stats_create_table(unsigned int cpu)
 	if (likely(!policy))
 		return;
 
+	i = cpufreq_times_create_policy(policy);
+	if (i) {
+		pr_err("Cannot create CPU%u frequency accounting: %d\n", cpu, i);
+		cpufreq_cpu_put(policy);
+		return;
+	}
+
 	table = cpufreq_frequency_get_table(policy->cpu);
 	if (likely(table)) {
 		for (i = 0; table[i].frequency != CPUFREQ_TABLE_END; i++) {
@@ -655,6 +674,8 @@ static int cpufreq_stat_notifier_trans(struct notifier_block *nb,
 
 	if (val != CPUFREQ_POSTCHANGE)
 		return 0;
+
+	cpufreq_times_record_transition(freq->cpu, freq->new);
 
 	stat = per_cpu(cpufreq_stats_table, freq->cpu);
 	if (!stat)
