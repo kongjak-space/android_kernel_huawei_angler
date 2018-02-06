@@ -52,12 +52,12 @@ config CPU_FREQ_STAT_DETAILS
 	  If in doubt, say N.
 
 config CPU_FREQ_TIMES
-	bool "CPU frequency time-in-state statistics"
-	depends on CPU_FREQ_STAT=y
+	bool "Per-task and per-UID CPU frequency time accounting"
+	depends on CPU_FREQ_STAT=y && UID_CPUTIME
 	help
-	  Export CPU time-in-state information through procfs.
-
-	  If in doubt, say N.
+	  Export per-task and per-UID CPU execution time at each policy
+	  frequency through procfs in USER_HZ ticks. UID totals survive task
+	  exit and CPU hotplug.
 
 choice
 	prompt "Default CPUFreq governor"

@@ -16,14 +16,28 @@
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpufreq_times.h>
+#include <linux/hashtable.h>
+#include <linux/init.h>
 #include <linux/jiffies.h>
+#include <linux/proc_fs.h>
 #include <linux/sched.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/threads.h>
 
-static DEFINE_SPINLOCK(task_time_in_state_lock); /* task->time_in_state */
+/* Lock order: uidhash_lock or tasklist_lock, then task_time_in_state_lock. */
+static DEFINE_SPINLOCK(task_time_in_state_lock);
+static DEFINE_HASHTABLE(uid_hash_table, 10);
+
+struct uid_entry {
+	struct hlist_node hash;
+	uid_t uid;
+	bool active;
+	bool visible;
+	unsigned int max_state;
+	u64 *time_in_state;
+};
 
 /**
  * struct cpu_freqs - per-cpu frequency information
@@ -44,7 +58,6 @@ static struct cpu_freqs *all_freqs[NR_CPUS];
 
 static unsigned int next_offset;
 
-/* Lock order: tasklist_lock, then task_time_in_state_lock. */
 static int resize_times(u64 **times, unsigned int *count, unsigned int size)
 {
 	u64 *new;
@@ -60,6 +73,91 @@ static int resize_times(u64 **times, unsigned int *count, unsigned int size)
 	*times = new;
 	*count = size;
 	return 0;
+}
+
+/* Caller must hold task_time_in_state_lock. */
+static struct uid_entry *find_uid_entry_locked(uid_t uid)
+{
+	struct uid_entry *uid_entry;
+
+	hash_for_each_possible(uid_hash_table, uid_entry, hash, uid)
+		if (uid_entry->uid == uid)
+			return uid_entry;
+	return NULL;
+}
+
+/* Caller holds uidhash_lock with a live user_struct reference. */
+int cpufreq_times_register_uid(kuid_t uid)
+{
+	struct uid_entry *uid_entry;
+	uid_t val = __kuid_val(uid);
+	unsigned long flags;
+	int ret = 0;
+
+	spin_lock_irqsave(&task_time_in_state_lock, flags);
+	uid_entry = find_uid_entry_locked(val);
+	if (!uid_entry) {
+		uid_entry = kzalloc(sizeof(*uid_entry), GFP_ATOMIC);
+		if (!uid_entry) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		ret = resize_times(&uid_entry->time_in_state,
+				   &uid_entry->max_state, next_offset);
+		if (ret) {
+			kfree(uid_entry);
+			goto out;
+		}
+		uid_entry->uid = val;
+		hash_add(uid_hash_table, &uid_entry->hash, val);
+	}
+	uid_entry->active = true;
+out:
+	spin_unlock_irqrestore(&task_time_in_state_lock, flags);
+	return ret;
+}
+
+/* Caller serializes user_struct destruction against registration. */
+void cpufreq_times_free_uid(kuid_t uid)
+{
+	struct uid_entry *uid_entry;
+	unsigned long flags;
+
+	spin_lock_irqsave(&task_time_in_state_lock, flags);
+	uid_entry = find_uid_entry_locked(__kuid_val(uid));
+	if (uid_entry) {
+		uid_entry->active = false;
+		if (!uid_entry->visible) {
+			hash_del(&uid_entry->hash);
+			kfree(uid_entry->time_in_state);
+			kfree(uid_entry);
+		}
+	}
+	spin_unlock_irqrestore(&task_time_in_state_lock, flags);
+}
+
+void cpufreq_task_times_remove_uids(uid_t first, uid_t last)
+{
+	struct uid_entry *uid_entry;
+	struct hlist_node *tmp;
+	unsigned long flags;
+	int bkt;
+
+	spin_lock_irqsave(&task_time_in_state_lock, flags);
+	hash_for_each_safe(uid_hash_table, bkt, tmp, uid_entry, hash) {
+		if (uid_entry->uid < first || uid_entry->uid > last)
+			continue;
+		if (uid_entry->active) {
+			memset(uid_entry->time_in_state, 0,
+			       uid_entry->max_state * sizeof(u64));
+			uid_entry->visible = false;
+		} else {
+			hash_del(&uid_entry->hash);
+			kfree(uid_entry->time_in_state);
+			kfree(uid_entry);
+		}
+	}
+	spin_unlock_irqrestore(&task_time_in_state_lock, flags);
 }
 
 /* Called with tasklist_lock held, before publishing the new task. */
@@ -97,8 +195,6 @@ int proc_time_in_state_show(struct seq_file *m, struct pid_namespace *ns,
 		if (m->count == m->size)
 			goto out;
 		for (i = 0; i < freqs->max_state; i++) {
-			if (freqs->freq_table[i] == CPUFREQ_ENTRY_INVALID)
-				continue;
 			cputime = 0;
 			if (freqs->offset + i < p->freq_max_state)
 				cputime = p->time_in_state[freqs->offset + i];
@@ -118,6 +214,7 @@ void cpufreq_acct_update_time(struct task_struct *p, u64 delta_ns)
 	unsigned long flags;
 	unsigned int state;
 	struct cpu_freqs *freqs;
+	struct uid_entry *uid_entry;
 
 	if (!delta_ns || is_idle_task(p))
 		return;
@@ -128,6 +225,11 @@ void cpufreq_acct_update_time(struct task_struct *p, u64 delta_ns)
 		state = freqs->offset + freqs->last_index;
 		if (state < p->freq_max_state)
 			p->time_in_state[state] += delta_ns;
+		uid_entry = find_uid_entry_locked(__kuid_val(task_uid(p)));
+		if (uid_entry) {
+			uid_entry->time_in_state[state] += delta_ns;
+			uid_entry->visible = true;
+		}
 	}
 	spin_unlock_irqrestore(&task_time_in_state_lock, flags);
 }
@@ -147,10 +249,11 @@ int cpufreq_times_create_policy(struct cpufreq_policy *policy)
 	unsigned int cpu, i, count = 0, size;
 	struct cpufreq_frequency_table *table;
 	struct cpu_freqs *freqs, *pos;
+	struct uid_entry *uid_entry;
 	struct task_struct *g, *p;
 	cpumask_t related_cpus;
 	unsigned long flags;
-	int ret = 0;
+	int bkt, ret = 0;
 
 	table = cpufreq_frequency_get_table(policy->cpu);
 	if (!table)
@@ -215,6 +318,12 @@ int cpufreq_times_create_policy(struct cpufreq_policy *policy)
 		if (ret)
 			goto out;
 	} while_each_thread(g, p);
+	hash_for_each(uid_hash_table, bkt, uid_entry, hash) {
+		ret = resize_times(&uid_entry->time_in_state,
+				   &uid_entry->max_state, size);
+		if (ret)
+			goto out;
+	}
 
 	freqs->last_index = cpufreq_times_get_index(freqs, policy->cur);
 	next_offset = size;
@@ -249,3 +358,82 @@ void cpufreq_times_remove_policy(struct cpufreq_policy *policy)
 		all_freqs[policy->cpu]->last_index = -1;
 	spin_unlock_irqrestore(&task_time_in_state_lock, flags);
 }
+
+static int uid_time_in_state_show(struct seq_file *m, void *v)
+{
+	struct uid_entry *uid_entry;
+	struct cpu_freqs *freqs;
+	unsigned long flags;
+	unsigned int cpu, i;
+	int bucket;
+
+	spin_lock_irqsave(&task_time_in_state_lock, flags);
+	seq_puts(m, "uid:");
+	if (m->count == m->size)
+		goto out;
+	for_each_possible_cpu(cpu) {
+		freqs = all_freqs[cpu];
+		if (!freqs || cpu != freqs->cpu)
+			continue;
+		for (i = 0; i < freqs->max_state; i++) {
+			seq_printf(m, " %u", freqs->freq_table[i]);
+			if (m->count == m->size)
+				goto out;
+		}
+	}
+	seq_putc(m, '\n');
+	if (m->count == m->size)
+		goto out;
+
+	hash_for_each(uid_hash_table, bucket, uid_entry, hash) {
+		if (!uid_entry->visible)
+			continue;
+		seq_printf(m, "%u:", uid_entry->uid);
+		if (m->count == m->size)
+			goto out;
+		for_each_possible_cpu(cpu) {
+			freqs = all_freqs[cpu];
+			if (!freqs || cpu != freqs->cpu)
+				continue;
+			for (i = 0; i < freqs->max_state; i++) {
+				u64 time = uid_entry->time_in_state[freqs->offset + i];
+
+				seq_printf(m, " %llu",
+					   (unsigned long long)nsec_to_clock_t(time));
+				if (m->count == m->size)
+					goto out;
+			}
+		}
+		seq_putc(m, '\n');
+		if (m->count == m->size)
+			goto out;
+	}
+out:
+	spin_unlock_irqrestore(&task_time_in_state_lock, flags);
+	return 0;
+}
+
+static int uid_time_in_state_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, uid_time_in_state_show, NULL);
+}
+
+static const struct file_operations uid_time_in_state_fops = {
+	.open		= uid_time_in_state_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static int __init cpufreq_times_init(void)
+{
+	int ret = cpufreq_times_register_uid(GLOBAL_ROOT_UID);
+
+	if (ret)
+		return ret;
+	if (!proc_create("uid_time_in_state", 0444, NULL,
+			 &uid_time_in_state_fops))
+		return -ENOMEM;
+	return 0;
+}
+early_initcall(cpufreq_times_init);

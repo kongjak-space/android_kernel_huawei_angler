@@ -17,6 +17,7 @@
 #include <linux/export.h>
 #include <linux/user_namespace.h>
 #include <linux/proc_ns.h>
+#include <linux/cpufreq_times.h>
 
 /*
  * userns count is 1 for root user, 1 for init_uts_ns,
@@ -127,6 +128,7 @@ static void free_user(struct user_struct *up, unsigned long flags)
 	__releases(&uidhash_lock)
 {
 	uid_hash_remove(up);
+	cpufreq_times_free_uid(up->uid);
 	spin_unlock_irqrestore(&uidhash_lock, flags);
 	key_put(up->uid_keyring);
 	key_put(up->session_keyring);
@@ -197,6 +199,15 @@ struct user_struct *alloc_uid(kuid_t uid)
 		}
 		spin_unlock_irq(&uidhash_lock);
 	}
+
+	/* Prepare UID accounting before credentials can expose this user. */
+	spin_lock_irq(&uidhash_lock);
+	if (cpufreq_times_register_uid(uid)) {
+		spin_unlock_irq(&uidhash_lock);
+		free_uid(up);
+		return NULL;
+	}
+	spin_unlock_irq(&uidhash_lock);
 
 	return up;
 
