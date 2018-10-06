@@ -30,6 +30,11 @@
 static DEFINE_SPINLOCK(task_time_in_state_lock);
 static DEFINE_HASHTABLE(uid_hash_table, 10);
 
+struct concurrent_times {
+	u64 active[NR_CPUS];
+	u64 policy[NR_CPUS];
+};
+
 struct uid_entry {
 	struct hlist_node hash;
 	uid_t uid;
@@ -37,6 +42,7 @@ struct uid_entry {
 	bool visible;
 	unsigned int max_state;
 	u64 *time_in_state;
+	struct concurrent_times concurrent;
 };
 
 /**
@@ -51,12 +57,16 @@ struct cpu_freqs {
 	unsigned int offset;
 	unsigned int max_state;
 	int last_index;
+	unsigned int concurrent_offset;
+	unsigned int num_cpus;
+	cpumask_t related_cpus;
 	unsigned int freq_table[0];
 };
 
 static struct cpu_freqs *all_freqs[NR_CPUS];
 
 static unsigned int next_offset;
+static unsigned int next_concurrent_offset;
 
 static int resize_times(u64 **times, unsigned int *count, unsigned int size)
 {
@@ -150,6 +160,8 @@ void cpufreq_task_times_remove_uids(uid_t first, uid_t last)
 		if (uid_entry->active) {
 			memset(uid_entry->time_in_state, 0,
 			       uid_entry->max_state * sizeof(u64));
+			memset(&uid_entry->concurrent, 0,
+			       sizeof(uid_entry->concurrent));
 			uid_entry->visible = false;
 		} else {
 			hash_del(&uid_entry->hash);
@@ -212,7 +224,8 @@ out:
 void cpufreq_acct_update_time(struct task_struct *p, u64 delta_ns)
 {
 	unsigned long flags;
-	unsigned int state;
+	unsigned int state, cpu, this_cpu;
+	unsigned int active_cpu_cnt = 1, policy_cpu_cnt = 1;
 	struct cpu_freqs *freqs;
 	struct uid_entry *uid_entry;
 
@@ -220,17 +233,34 @@ void cpufreq_acct_update_time(struct task_struct *p, u64 delta_ns)
 		return;
 
 	spin_lock_irqsave(&task_time_in_state_lock, flags);
-	freqs = all_freqs[task_cpu(p)];
-	if (freqs && freqs->last_index >= 0) {
+	this_cpu = task_cpu(p);
+	freqs = all_freqs[this_cpu];
+	if (!freqs)
+		goto out;
+	uid_entry = find_uid_entry_locked(__kuid_val(task_uid(p)));
+	if (freqs->last_index >= 0) {
 		state = freqs->offset + freqs->last_index;
 		if (state < p->freq_max_state)
 			p->time_in_state[state] += delta_ns;
-		uid_entry = find_uid_entry_locked(__kuid_val(task_uid(p)));
-		if (uid_entry) {
+		if (uid_entry)
 			uid_entry->time_in_state[state] += delta_ns;
-			uid_entry->visible = true;
-		}
 	}
+	if (!uid_entry)
+		goto out;
+
+	/* The running, non-idle task already accounts for this_cpu. */
+	for_each_possible_cpu(cpu) {
+		if (cpu == this_cpu || !cpu_online(cpu) || idle_cpu(cpu))
+			continue;
+		++active_cpu_cnt;
+		if (cpumask_test_cpu(cpu, &freqs->related_cpus))
+			++policy_cpu_cnt;
+	}
+	uid_entry->concurrent.active[active_cpu_cnt - 1] += delta_ns;
+	uid_entry->concurrent.policy[freqs->concurrent_offset +
+				     policy_cpu_cnt - 1] += delta_ns;
+	uid_entry->visible = true;
+out:
 	spin_unlock_irqrestore(&task_time_in_state_lock, flags);
 }
 
@@ -251,7 +281,6 @@ int cpufreq_times_create_policy(struct cpufreq_policy *policy)
 	struct cpu_freqs *freqs, *pos;
 	struct uid_entry *uid_entry;
 	struct task_struct *g, *p;
-	cpumask_t related_cpus;
 	unsigned long flags;
 	int bkt, ret = 0;
 
@@ -272,12 +301,13 @@ int cpufreq_times_create_policy(struct cpufreq_policy *policy)
 		    cpufreq_times_get_index(freqs, table[i].frequency) < 0)
 			freqs->freq_table[freqs->max_state++] = table[i].frequency;
 
-	cpumask_and(&related_cpus, policy->related_cpus, cpu_possible_mask);
-	if (!cpumask_test_cpu(policy->cpu, &related_cpus)) {
+	cpumask_and(&freqs->related_cpus, policy->related_cpus, cpu_possible_mask);
+	if (!cpumask_test_cpu(policy->cpu, &freqs->related_cpus)) {
 		kfree(freqs);
 		return -EINVAL;
 	}
-	freqs->cpu = cpumask_first(&related_cpus);
+	freqs->cpu = cpumask_first(&freqs->related_cpus);
+	freqs->num_cpus = cpumask_weight(&freqs->related_cpus);
 
 	write_lock_irqsave(&tasklist_lock, flags);
 	spin_lock(&task_time_in_state_lock);
@@ -286,16 +316,10 @@ int cpufreq_times_create_policy(struct cpufreq_policy *policy)
 		/* Hotplug must not renumber previously accumulated counters. */
 		if (pos->max_state != freqs->max_state ||
 		    memcmp(pos->freq_table, freqs->freq_table,
-			   pos->max_state * sizeof(*pos->freq_table))) {
+			   pos->max_state * sizeof(*pos->freq_table)) ||
+		    !cpumask_equal(&pos->related_cpus, &freqs->related_cpus)) {
 			ret = -EINVAL;
 			goto out;
-		}
-		for_each_possible_cpu(cpu) {
-			if ((all_freqs[cpu] == pos) !=
-			    cpumask_test_cpu(cpu, &related_cpus)) {
-				ret = -EINVAL;
-				goto out;
-			}
 		}
 		pos->last_index = cpufreq_times_get_index(pos, policy->cur);
 		goto out;
@@ -304,13 +328,19 @@ int cpufreq_times_create_policy(struct cpufreq_policy *policy)
 		ret = -EOVERFLOW;
 		goto out;
 	}
-	for_each_cpu(cpu, &related_cpus) {
+	for_each_cpu(cpu, &freqs->related_cpus) {
 		if (all_freqs[cpu]) {
 			ret = -EINVAL;
 			goto out;
 		}
 	}
 
+	/* Policies are disjoint and use at most one concurrency slot per CPU. */
+	if (freqs->num_cpus > num_possible_cpus() - next_concurrent_offset) {
+		ret = -EOVERFLOW;
+		goto out;
+	}
+	freqs->concurrent_offset = next_concurrent_offset;
 	freqs->offset = next_offset;
 	size = next_offset + freqs->max_state;
 	do_each_thread(g, p) {
@@ -327,7 +357,8 @@ int cpufreq_times_create_policy(struct cpufreq_policy *policy)
 
 	freqs->last_index = cpufreq_times_get_index(freqs, policy->cur);
 	next_offset = size;
-	for_each_cpu(cpu, &related_cpus)
+	next_concurrent_offset += freqs->num_cpus;
+	for_each_cpu(cpu, &freqs->related_cpus)
 		all_freqs[cpu] = freqs;
 	freqs = NULL;
 out:
@@ -425,6 +456,108 @@ static const struct file_operations uid_time_in_state_fops = {
 	.release	= single_release,
 };
 
+static int concurrent_time_show(struct seq_file *m, bool policy)
+{
+	struct uid_entry *uid_entry;
+	struct cpu_freqs *freqs;
+	unsigned long flags;
+	unsigned int cpu, i;
+	unsigned int possible = num_possible_cpus();
+	bool first_policy = true;
+	int bucket;
+
+	spin_lock_irqsave(&task_time_in_state_lock, flags);
+	if (policy) {
+		for_each_possible_cpu(cpu) {
+			freqs = all_freqs[cpu];
+			if (!freqs || freqs->cpu != cpu)
+				continue;
+			seq_printf(m, "%spolicy%u: %u", first_policy ? "" : " ",
+				   cpu, freqs->num_cpus);
+			if (m->count == m->size)
+				goto out;
+			first_policy = false;
+		}
+		seq_putc(m, '\n');
+	} else {
+		seq_printf(m, "cpus: %u\n", possible);
+	}
+	if (m->count == m->size)
+		goto out;
+
+	hash_for_each(uid_hash_table, bucket, uid_entry, hash) {
+		if (!uid_entry->visible)
+			continue;
+		seq_printf(m, "%u:", uid_entry->uid);
+		if (m->count == m->size)
+			goto out;
+		if (policy) {
+			for_each_possible_cpu(cpu) {
+				freqs = all_freqs[cpu];
+				if (!freqs || freqs->cpu != cpu)
+					continue;
+				for (i = 0; i < freqs->num_cpus; i++) {
+					u64 time = uid_entry->concurrent.policy[
+						freqs->concurrent_offset + i];
+					seq_printf(m, " %llu",
+						   (unsigned long long)nsec_to_clock_t(time));
+					if (m->count == m->size)
+						goto out;
+				}
+			}
+		} else {
+			for (i = 0; i < possible; i++) {
+				u64 time = uid_entry->concurrent.active[i];
+
+				seq_printf(m, " %llu",
+					   (unsigned long long)nsec_to_clock_t(time));
+				if (m->count == m->size)
+					goto out;
+			}
+		}
+		seq_putc(m, '\n');
+		if (m->count == m->size)
+			goto out;
+	}
+out:
+	spin_unlock_irqrestore(&task_time_in_state_lock, flags);
+	return 0;
+}
+
+static int concurrent_active_time_show(struct seq_file *m, void *v)
+{
+	return concurrent_time_show(m, false);
+}
+
+static int concurrent_policy_time_show(struct seq_file *m, void *v)
+{
+	return concurrent_time_show(m, true);
+}
+
+static int concurrent_active_time_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, concurrent_active_time_show, NULL);
+}
+
+static const struct file_operations concurrent_active_time_fops = {
+	.open		= concurrent_active_time_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static int concurrent_policy_time_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, concurrent_policy_time_show, NULL);
+}
+
+static const struct file_operations concurrent_policy_time_fops = {
+	.open		= concurrent_policy_time_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
 static int __init cpufreq_times_init(void)
 {
 	int ret = cpufreq_times_register_uid(GLOBAL_ROOT_UID);
@@ -434,6 +567,18 @@ static int __init cpufreq_times_init(void)
 	if (!proc_create("uid_time_in_state", 0444, NULL,
 			 &uid_time_in_state_fops))
 		return -ENOMEM;
+	if (!proc_create("uid_concurrent_active_time", 0444, NULL,
+			 &concurrent_active_time_fops))
+		goto remove_freq;
+	if (!proc_create("uid_concurrent_policy_time", 0444, NULL,
+			 &concurrent_policy_time_fops))
+		goto remove_active;
 	return 0;
+
+remove_active:
+	remove_proc_entry("uid_concurrent_active_time", NULL);
+remove_freq:
+	remove_proc_entry("uid_time_in_state", NULL);
+	return -ENOMEM;
 }
 early_initcall(cpufreq_times_init);

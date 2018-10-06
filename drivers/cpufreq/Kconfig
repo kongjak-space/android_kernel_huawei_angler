@@ -58,6 +58,9 @@ config CPU_FREQ_TIMES
 	  Export per-task and per-UID CPU execution time at each policy
 	  frequency through procfs in USER_HZ ticks. UID totals survive task
 	  exit and CPU hotplug.
+	  The UID concurrency files count simultaneous non-idle CPUs
+	  system-wide and within each policy for Android BatteryStats.
+	  Storage is allocated at task, UID and policy creation, not on ticks.
 
 choice
 	prompt "Default CPUFreq governor"
