@@ -286,8 +286,7 @@ struct bpf_prog_aux;
 })
 
 /* Macro to invoke filter function. */
-#define SK_RUN_FILTER(filter, ctx) \
-	(*filter->prog->bpf_func)(ctx, filter->prog->insnsi)
+#define SK_RUN_FILTER(filter, ctx) BPF_PROG_RUN((filter)->prog, ctx)
 
 #ifdef CONFIG_COMPAT
 /* A struct sock_filter is architecture independent. */
@@ -334,7 +333,17 @@ struct sk_filter {
 	struct bpf_prog	*prog;
 };
 
-#define BPF_PROG_RUN(filter, ctx)  (*filter->bpf_func)(ctx, filter->insnsi)
+static inline u32 bpf_prog_run(const struct bpf_prog *prog, const void *ctx)
+{
+	u32 res;
+
+	preempt_disable();
+	res = prog->bpf_func(ctx, prog->insnsi);
+	preempt_enable();
+	return res;
+}
+
+#define BPF_PROG_RUN(prog, ctx) bpf_prog_run((prog), (ctx))
 
 #ifdef CONFIG_BPF_SYSCALL
 int bpf_run_tc_classifier(const struct bpf_prog *prog, struct sk_buff *skb);
