@@ -346,7 +346,7 @@ struct bpf_prog *bpf_prog_get_type_path(const char *path,
 				       enum bpf_prog_type type)
 {
 	enum bpf_type obj_type;
-	struct bpf_prog *prog = bpf_obj_do_get(path, &obj_type, O_RDWR);
+	struct bpf_prog *prog = bpf_obj_do_get(path, &obj_type, O_RDONLY);
 
 	if (IS_ERR(prog))
 		return prog;
