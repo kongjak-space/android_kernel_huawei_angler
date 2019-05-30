@@ -28,6 +28,11 @@ struct bpf_map_ops {
 	int (*map_delete_elem)(struct bpf_map *map, void *key);
 };
 
+struct bpf_map_memory {
+	u32 pages;
+	struct user_struct *user;
+};
+
 struct bpf_map {
 	atomic_t refcnt;
 	enum bpf_map_type map_type;
@@ -35,8 +40,7 @@ struct bpf_map {
 	u32 value_size;
 	u32 max_entries;
 	u32 map_flags;
-	u32 pages;
-	struct user_struct *user;
+	struct bpf_map_memory memory;
 	struct bpf_map_ops *ops;
 	struct work_struct work;
 #ifdef CONFIG_SECURITY
@@ -181,7 +185,10 @@ struct bpf_map *bpf_map_get(u32 ufd);
 struct bpf_map *bpf_map_inc(struct bpf_map *map);
 int bpf_map_new_fd(struct bpf_map *map, int flags);
 int bpf_get_file_flag(u32 flags);
-int bpf_map_precharge_memlock(u32 pages);
+int bpf_map_charge_init(struct bpf_map_memory *mem, u32 pages);
+void bpf_map_charge_finish(struct bpf_map_memory *mem);
+void bpf_map_charge_move(struct bpf_map_memory *dst,
+			 struct bpf_map_memory *src);
 void *bpf_map_area_alloc(size_t size);
 void bpf_map_area_free(void *base);
 int bpf_prog_new_fd(struct bpf_prog *prog);

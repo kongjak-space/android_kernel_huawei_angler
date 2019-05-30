@@ -73,54 +73,60 @@ void bpf_map_area_free(void *area)
 	kvfree(area);
 }
 
-int bpf_map_precharge_memlock(u32 pages)
+static int bpf_charge_memlock(struct user_struct *user, u32 pages)
 {
-	struct user_struct *user = get_current_user();
-	unsigned long memlock_limit, cur;
+	unsigned long memlock_limit = rlimit(RLIMIT_MEMLOCK) >> PAGE_SHIFT;
 
-	memlock_limit = rlimit(RLIMIT_MEMLOCK) >> PAGE_SHIFT;
-	cur = atomic_long_read(&user->locked_vm);
-	free_uid(user);
-	if (cur + pages > memlock_limit)
-		return -EPERM;
-	return 0;
-}
-
-static int bpf_map_charge_memlock(struct bpf_map *map)
-{
-	struct user_struct *user = get_current_user();
-	unsigned long memlock_limit;
-
-	memlock_limit = rlimit(RLIMIT_MEMLOCK) >> PAGE_SHIFT;
-
-	atomic_long_add(map->pages, &user->locked_vm);
-
-	if (atomic_long_read(&user->locked_vm) > memlock_limit) {
-		atomic_long_sub(map->pages, &user->locked_vm);
-		free_uid(user);
+	if (atomic_long_add_return(pages, &user->locked_vm) > memlock_limit) {
+		atomic_long_sub(pages, &user->locked_vm);
 		return -EPERM;
 	}
-	map->user = user;
 	return 0;
 }
 
-static void bpf_map_uncharge_memlock(struct bpf_map *map)
+int bpf_map_charge_init(struct bpf_map_memory *mem, u32 pages)
 {
-	struct user_struct *user = map->user;
+	struct user_struct *user = get_current_user();
+	int ret;
 
-	atomic_long_sub(map->pages, &user->locked_vm);
-	free_uid(user);
+	ret = bpf_charge_memlock(user, pages);
+	if (ret) {
+		free_uid(user);
+		return ret;
+	}
+
+	mem->pages = pages;
+	mem->user = user;
+
+	return 0;
+}
+
+void bpf_map_charge_finish(struct bpf_map_memory *mem)
+{
+	atomic_long_sub(mem->pages, &mem->user->locked_vm);
+	free_uid(mem->user);
+}
+
+void bpf_map_charge_move(struct bpf_map_memory *dst,
+			 struct bpf_map_memory *src)
+{
+	*dst = *src;
+
+	/* Make sure src will not be used for the redundant uncharging. */
+	memset(src, 0, sizeof(struct bpf_map_memory));
 }
 
 /* called from workqueue */
 static void bpf_map_free_deferred(struct work_struct *work)
 {
 	struct bpf_map *map = container_of(work, struct bpf_map, work);
+	struct bpf_map_memory mem;
 
+	bpf_map_charge_move(&mem, &map->memory);
 	security_bpf_map_free(map);
-	bpf_map_uncharge_memlock(map);
 	/* implementation dependent freeing */
 	map->ops->map_free(map);
+	bpf_map_charge_finish(&mem);
 }
 
 /* decrement map refcnt and schedule it for freeing via workqueue
@@ -183,6 +189,7 @@ int bpf_get_file_flag(u32 flags)
 /* called via syscall */
 static int map_create(union bpf_attr *attr)
 {
+	struct bpf_map_memory mem;
 	struct bpf_map *map;
 	int f_flags;
 	int err;
@@ -208,25 +215,21 @@ static int map_create(union bpf_attr *attr)
 	if (err)
 		goto free_map;
 
-	err = bpf_map_charge_memlock(map);
-	if (err)
-		goto free_map_security;
-
 	err = bpf_map_new_fd(map, f_flags);
 
 	if (err < 0)
 		/* failed to allocate fd */
-		goto free_map_uncharge;
+		goto free_map_security;
 
 	return err;
 
-free_map_uncharge:
-	bpf_map_uncharge_memlock(map);
 free_map_security:
 	security_bpf_map_free(map);
 
 free_map:
+	bpf_map_charge_move(&mem, &map->memory);
 	map->ops->map_free(map);
+	bpf_map_charge_finish(&mem);
 	return err;
 }
 
