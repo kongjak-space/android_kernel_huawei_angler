@@ -437,6 +437,9 @@ struct perf_event {
 	int				cgrp_defer_enabled;
 #endif
 
+#ifdef CONFIG_SECURITY
+	void				*security;
+#endif
 #endif /* CONFIG_PERF_EVENTS */
 };
 
@@ -715,25 +718,25 @@ extern int perf_cpu_time_max_percent_handler(struct ctl_table *table, int write,
 		loff_t *ppos);
 
 
+/* perf_event_open() access checks, in addition to perf_event_paranoid. */
+#define PERF_SECURITY_OPEN	0
+#define PERF_SECURITY_CPU	1
+#define PERF_SECURITY_KERNEL	2
+#define PERF_SECURITY_TRACEPOINT	3
+
 static inline bool perf_paranoid_any(void)
 {
 	return sysctl_perf_event_paranoid > 2;
 }
 
-static inline bool perf_paranoid_tracepoint_raw(void)
+static inline bool perf_is_paranoid(void)
 {
 	return sysctl_perf_event_paranoid > -1;
 }
 
-static inline bool perf_paranoid_cpu(void)
-{
-	return sysctl_perf_event_paranoid > 0;
-}
-
-static inline bool perf_paranoid_kernel(void)
-{
-	return sysctl_perf_event_paranoid > 1;
-}
+int perf_allow_cpu(void);
+int perf_allow_kernel(void);
+int perf_allow_tracepoint(void);
 
 extern void perf_event_init(void);
 extern void perf_tp_event(u64 addr, u64 count, void *record,

@@ -54,6 +54,7 @@ struct msg_queue;
 struct xattr;
 struct xfrm_sec_ctx;
 struct mm_struct;
+struct perf_event;
 
 /* Maximum number of letters for an LSM name string */
 #define SECURITY_NAME_MAX	10
@@ -1701,6 +1702,13 @@ struct security_operations {
     int (*bpf_prog_alloc_security)(struct bpf_prog_aux *aux);
     void (*bpf_prog_free_security)(struct bpf_prog_aux *aux);
 #endif /* CONFIG_BPF_SYSCALL */
+#ifdef CONFIG_PERF_EVENTS
+	int (*perf_event_open)(int type);
+	int (*perf_event_alloc)(struct perf_event *event);
+	void (*perf_event_free)(struct perf_event *event);
+	int (*perf_event_read)(struct perf_event *event);
+	int (*perf_event_write)(struct perf_event *event);
+#endif
 };
 
 /* prototypes */
@@ -3190,6 +3198,40 @@ static inline int yama_task_prctl(int option, unsigned long arg2,
 	return -ENOSYS;
 }
 #endif /* CONFIG_SECURITY_YAMA */
+
+#ifdef CONFIG_PERF_EVENTS
+#ifdef CONFIG_SECURITY
+int security_perf_event_open(int type);
+int security_perf_event_alloc(struct perf_event *event);
+void security_perf_event_free(struct perf_event *event);
+int security_perf_event_read(struct perf_event *event);
+int security_perf_event_write(struct perf_event *event);
+#else
+static inline int security_perf_event_open(int type)
+{
+	return 0;
+}
+
+static inline int security_perf_event_alloc(struct perf_event *event)
+{
+	return 0;
+}
+
+static inline void security_perf_event_free(struct perf_event *event)
+{
+}
+
+static inline int security_perf_event_read(struct perf_event *event)
+{
+	return 0;
+}
+
+static inline int security_perf_event_write(struct perf_event *event)
+{
+	return 0;
+}
+#endif /* CONFIG_SECURITY */
+#endif /* CONFIG_PERF_EVENTS */
 
 #endif /* ! __LINUX_SECURITY_H */
 

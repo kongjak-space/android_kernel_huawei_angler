@@ -135,6 +135,33 @@ int __init register_security(struct security_operations *ops)
 
 /* Security operations */
 
+#ifdef CONFIG_PERF_EVENTS
+int security_perf_event_open(int type)
+{
+	return security_ops->perf_event_open(type);
+}
+
+int security_perf_event_alloc(struct perf_event *event)
+{
+	return security_ops->perf_event_alloc(event);
+}
+
+void security_perf_event_free(struct perf_event *event)
+{
+	security_ops->perf_event_free(event);
+}
+
+int security_perf_event_read(struct perf_event *event)
+{
+	return security_ops->perf_event_read(event);
+}
+
+int security_perf_event_write(struct perf_event *event)
+{
+	return security_ops->perf_event_write(event);
+}
+#endif
+
 #ifdef CONFIG_BPF_SYSCALL
 int security_bpf(int cmd, union bpf_attr *attr, unsigned int size)
 {

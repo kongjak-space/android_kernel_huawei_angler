@@ -12,6 +12,32 @@
 
 #include <linux/security.h>
 
+#ifdef CONFIG_PERF_EVENTS
+static int cap_perf_event_open(int type)
+{
+	return 0;
+}
+
+static int cap_perf_event_alloc(struct perf_event *event)
+{
+	return 0;
+}
+
+static void cap_perf_event_free(struct perf_event *event)
+{
+}
+
+static int cap_perf_event_read(struct perf_event *event)
+{
+	return 0;
+}
+
+static int cap_perf_event_write(struct perf_event *event)
+{
+	return 0;
+}
+#endif
+
 static int cap_bpf(int cmd, union bpf_attr *attr, unsigned int size)
 {
 	return 0;
@@ -952,6 +978,13 @@ static void cap_audit_rule_free(void *lsmrule)
 
 void __init security_fixup_ops(struct security_operations *ops)
 {
+#ifdef CONFIG_PERF_EVENTS
+	set_to_cap_if_null(ops, perf_event_open);
+	set_to_cap_if_null(ops, perf_event_alloc);
+	set_to_cap_if_null(ops, perf_event_free);
+	set_to_cap_if_null(ops, perf_event_read);
+	set_to_cap_if_null(ops, perf_event_write);
+#endif
 #ifdef CONFIG_BPF_SYSCALL
 	set_to_cap_if_null(ops, bpf);
 	set_to_cap_if_null(ops, bpf_map);

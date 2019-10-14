@@ -35,6 +35,7 @@
 #include <linux/anon_inodes.h>
 #include <linux/kernel_stat.h>
 #include <linux/perf_event.h>
+#include <linux/security.h>
 #include <linux/ftrace_event.h>
 #include <linux/hw_breakpoint.h>
 #include <linux/mm_types.h>
@@ -138,6 +139,27 @@ static bool is_kernel_event(struct perf_event *event)
 #define PERF_SAMPLE_BRANCH_PERM_PLM \
 	(PERF_SAMPLE_BRANCH_KERNEL |\
 	 PERF_SAMPLE_BRANCH_HV)
+
+int perf_allow_cpu(void)
+{
+	if (sysctl_perf_event_paranoid > 0 && !capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	return security_perf_event_open(PERF_SECURITY_CPU);
+}
+
+int perf_allow_kernel(void)
+{
+	if (sysctl_perf_event_paranoid > 1 && !capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	return security_perf_event_open(PERF_SECURITY_KERNEL);
+}
+
+int perf_allow_tracepoint(void)
+{
+	if (perf_is_paranoid() && !capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	return security_perf_event_open(PERF_SECURITY_TRACEPOINT);
+}
 
 enum event_type_t {
 	EVENT_FLEXIBLE = 0x1,
@@ -3128,9 +3150,9 @@ find_get_context(struct pmu *pmu, struct task_struct *task, int cpu)
 	int ctxn, err;
 
 	if (!task) {
-		/* Must be root to operate on a CPU event: */
-		if (perf_paranoid_cpu() && !capable(CAP_SYS_ADMIN))
-			return ERR_PTR(-EACCES);
+		err = perf_allow_cpu();
+		if (err)
+			return ERR_PTR(err);
 
 		/*
 		 * We could be clever and allow to attach a event to an
@@ -3216,6 +3238,7 @@ static void ring_buffer_detach(struct perf_event *event, struct ring_buffer *rb)
 static void free_event(struct perf_event *event)
 {
 	irq_work_sync(&event->pending);
+	security_perf_event_free(event);
 
 	if (!event->parent) {
 		if (event->attach_state & PERF_ATTACH_TASK)
@@ -3548,6 +3571,10 @@ perf_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 	struct perf_event_context *ctx;
 	int ret;
 
+	ret = security_perf_event_read(event);
+	if (ret)
+		return ret;
+
 	ctx = perf_event_ctx_lock(event);
 	ret = perf_read_hw(event, buf, count);
 	perf_event_ctx_unlock(event, ctx);
@@ -3731,6 +3758,11 @@ static long perf_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct perf_event *event = file->private_data;
 	struct perf_event_context *ctx;
 	long ret;
+
+	/* Treat ioctl as a write: it can change the event. */
+	ret = security_perf_event_write(event);
+	if (ret)
+		return ret;
 
 	ctx = perf_event_ctx_lock(event);
 	ret = _perf_ioctl(event, cmd, arg);
@@ -4112,6 +4144,10 @@ static int perf_mmap(struct file *file, struct vm_area_struct *vma)
 	if (!(vma->vm_flags & VM_SHARED))
 		return -EINVAL;
 
+	ret = security_perf_event_read(event);
+	if (ret)
+		return ret;
+
 	vma_size = vma->vm_end - vma->vm_start;
 	nr_pages = (vma_size / PAGE_SIZE) - 1;
 
@@ -4168,7 +4204,7 @@ again:
 	lock_limit >>= PAGE_SHIFT;
 	locked = vma->vm_mm->pinned_vm + extra;
 
-	if ((locked > lock_limit) && perf_paranoid_tracepoint_raw() &&
+	if ((locked > lock_limit) && perf_is_paranoid() &&
 		!capable(CAP_IPC_LOCK)) {
 		ret = -EPERM;
 		goto unlock;
@@ -6661,6 +6697,12 @@ perf_event_alloc(struct perf_event_attr *attr, int cpu,
 
 	event->parent		= parent_event;
 
+	err = security_perf_event_alloc(event);
+	if (err) {
+		kfree(event);
+		return ERR_PTR(err);
+	}
+
 	event->ns		= get_pid_ns(task_active_pid_ns(current));
 	event->id		= atomic64_inc_return(&perf_event_id);
 
@@ -6718,6 +6760,7 @@ done:
 	if (err) {
 		if (event->ns)
 			put_pid_ns(event->ns);
+		security_perf_event_free(event);
 		kfree(event);
 		return ERR_PTR(err);
 	}
@@ -6804,7 +6847,8 @@ static int perf_copy_attr(struct perf_event_attr __user *uattr,
 	if (ret)
 		return -EFAULT;
 
-	if (attr->__reserved_1)
+	/* constraint_duplicate is set by the MSM PMU, never by userspace. */
+	if (attr->constraint_duplicate || attr->__reserved_1)
 		return -EINVAL;
 
 	if (attr->sample_type & ~(PERF_SAMPLE_MAX-1))
@@ -6824,15 +6868,9 @@ static int perf_copy_attr(struct perf_event_attr __user *uattr,
 		if (!(mask & ~PERF_SAMPLE_BRANCH_PLM_ALL))
 			return -EINVAL;
 
-		/* kernel level capture: check permissions */
-		if ((mask & PERF_SAMPLE_BRANCH_PERM_PLM)
-		    && perf_paranoid_kernel() && !capable(CAP_SYS_ADMIN))
-			return -EACCES;
-
 		/* propagate priv level, when not set for branch */
 		if (!(mask & PERF_SAMPLE_BRANCH_PLM_ALL)) {
 
-			/* exclude_kernel checked on syscall entry */
 			if (!attr->exclude_kernel)
 				mask |= PERF_SAMPLE_BRANCH_KERNEL;
 
@@ -6845,6 +6883,12 @@ static int perf_copy_attr(struct perf_event_attr __user *uattr,
 			 * adjust user setting (for HW filter setup)
 			 */
 			attr->branch_sample_type = mask;
+		}
+
+		if (mask & PERF_SAMPLE_BRANCH_PERM_PLM) {
+			ret = perf_allow_kernel();
+			if (ret)
+				return ret;
 		}
 	}
 
@@ -7020,12 +7064,14 @@ SYSCALL_DEFINE5(perf_event_open,
 	if (err)
 		return err;
 
-	if (attr.constraint_duplicate || attr.__reserved_1)
-		return -EINVAL;
+	err = security_perf_event_open(PERF_SECURITY_OPEN);
+	if (err)
+		return err;
 
 	if (!attr.exclude_kernel) {
-		if (perf_paranoid_kernel() && !capable(CAP_SYS_ADMIN))
-			return -EACCES;
+		err = perf_allow_kernel();
+		if (err)
+			return err;
 	}
 
 	if (attr.freq) {
@@ -7047,7 +7093,6 @@ SYSCALL_DEFINE5(perf_event_open,
 
 	if (flags & PERF_FLAG_FD_CLOEXEC)
 		f_flags |= O_CLOEXEC;
-
 	event_fd = get_unused_fd_flags(f_flags);
 	if (event_fd < 0)
 		return event_fd;
@@ -7196,7 +7241,7 @@ SYSCALL_DEFINE5(perf_event_open,
 	}
 
 	event_file = anon_inode_getfile("[perf_event]", &perf_fops, event,
-					f_flags);
+				       f_flags);
 	if (IS_ERR(event_file)) {
 		err = PTR_ERR(event_file);
 		goto err_context;

@@ -24,10 +24,12 @@ static int	total_ref_count;
 static int perf_trace_event_perm(struct ftrace_event_call *tp_event,
 				 struct perf_event *p_event)
 {
-	/* The ftrace function trace is allowed only for root. */
-	if (ftrace_event_is_function(tp_event) &&
-	    perf_paranoid_tracepoint_raw() && !capable(CAP_SYS_ADMIN))
-		return -EPERM;
+	if (ftrace_event_is_function(tp_event)) {
+		int ret = perf_allow_tracepoint();
+
+		if (ret)
+			return ret;
+	}
 
 	/* No tracing, just counting, so no obvious leak */
 	if (!(p_event->attr.sample_type & PERF_SAMPLE_RAW))
@@ -40,13 +42,9 @@ static int perf_trace_event_perm(struct ftrace_event_call *tp_event,
 	}
 
 	/*
-	 * ...otherwise raw tracepoint data can be a severe data leak,
-	 * only allow root to have these.
+	 * ...otherwise raw tracepoint data can expose kernel state.
 	 */
-	if (perf_paranoid_tracepoint_raw() && !capable(CAP_SYS_ADMIN))
-		return -EPERM;
-
-	return 0;
+	return perf_allow_tracepoint();
 }
 
 static int perf_trace_event_reg(struct ftrace_event_call *tp_event,

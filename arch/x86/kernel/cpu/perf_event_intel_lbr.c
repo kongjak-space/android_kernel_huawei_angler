@@ -319,8 +319,10 @@ static int intel_pmu_setup_sw_lbr_filter(struct perf_event *event)
 		mask |= X86_BR_USER;
 
 	if (br_type & PERF_SAMPLE_BRANCH_KERNEL) {
-		if (perf_paranoid_kernel() && !capable(CAP_SYS_ADMIN))
-			return -EACCES;
+		int ret = perf_allow_kernel();
+
+		if (ret)
+			return ret;
 		mask |= X86_BR_KERNEL;
 	}
 
