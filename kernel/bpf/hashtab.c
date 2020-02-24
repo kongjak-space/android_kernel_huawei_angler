@@ -611,6 +611,7 @@ static int htab_map_update_elem(struct bpf_map *map, void *key, void *value,
 	head = &b->head;
 
 	/* bpf_map_update_elem() can be called in_irq() */
+	bpf_disable_instrumentation();
 	raw_spin_lock_irqsave(&b->lock, flags);
 
 	l_old = lookup_elem_raw(head, hash, key, key_size);
@@ -639,6 +640,7 @@ static int htab_map_update_elem(struct bpf_map *map, void *key, void *value,
 	ret = 0;
 err:
 	raw_spin_unlock_irqrestore(&b->lock, flags);
+	bpf_enable_instrumentation();
 	return ret;
 }
 
@@ -668,6 +670,7 @@ static int __htab_percpu_map_update_elem(struct bpf_map *map, void *key,
 	head = &b->head;
 
 	/* bpf_map_update_elem() can be called in_irq() */
+	bpf_disable_instrumentation();
 	raw_spin_lock_irqsave(&b->lock, flags);
 
 	l_old = lookup_elem_raw(head, hash, key, key_size);
@@ -692,6 +695,7 @@ static int __htab_percpu_map_update_elem(struct bpf_map *map, void *key,
 	ret = 0;
 err:
 	raw_spin_unlock_irqrestore(&b->lock, flags);
+	bpf_enable_instrumentation();
 	return ret;
 }
 
@@ -720,6 +724,7 @@ static int htab_map_delete_elem(struct bpf_map *map, void *key)
 	b = __select_bucket(htab, hash);
 	head = &b->head;
 
+	bpf_disable_instrumentation();
 	raw_spin_lock_irqsave(&b->lock, flags);
 
 	l = lookup_elem_raw(head, hash, key, key_size);
@@ -731,6 +736,7 @@ static int htab_map_delete_elem(struct bpf_map *map, void *key)
 	}
 
 	raw_spin_unlock_irqrestore(&b->lock, flags);
+	bpf_enable_instrumentation();
 	return ret;
 }
 
