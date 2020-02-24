@@ -177,6 +177,23 @@ struct bpf_prog_aux {
 
 #ifdef CONFIG_BPF_SYSCALL
 DECLARE_PER_CPU(int, bpf_prog_active);
+
+/*
+ * Block execution of BPF programs attached to instrumentation
+ * while map operations can hold a hash bucket lock.
+ */
+static inline void bpf_disable_instrumentation(void)
+{
+	preempt_disable();
+	this_cpu_inc(bpf_prog_active);
+}
+
+static inline void bpf_enable_instrumentation(void)
+{
+	this_cpu_dec(bpf_prog_active);
+	preempt_enable();
+}
+
 extern const struct file_operations bpf_map_fops;
 extern const struct file_operations bpf_prog_fops;
 void bpf_prog_put(struct bpf_prog *prog);
