@@ -49,13 +49,13 @@ void bpf_register_map_type(struct bpf_map_type_list *tl)
 	list_add(&tl->list_node, &bpf_map_types);
 }
 
-void *bpf_map_area_alloc(size_t size)
+static void *bpf_area_alloc(size_t size, gfp_t gfp)
 {
 	/* We definitely need __GFP_NORETRY, so OOM killer doesn't
 	 * trigger under memory pressure as we really just want to
 	 * fail instead.
 	 */
-	const gfp_t flags = __GFP_NOWARN | __GFP_NORETRY | __GFP_ZERO;
+	const gfp_t flags = __GFP_NOWARN | __GFP_NORETRY | gfp;
 	void *area;
 
 	if (size <= (PAGE_SIZE << PAGE_ALLOC_COSTLY_ORDER)) {
@@ -66,6 +66,11 @@ void *bpf_map_area_alloc(size_t size)
 
 	return __vmalloc(size, GFP_KERNEL | __GFP_HIGHMEM | flags,
 			 PAGE_KERNEL);
+}
+
+void *bpf_map_area_alloc(size_t size)
+{
+	return bpf_area_alloc(size, __GFP_ZERO);
 }
 
 void bpf_map_area_free(void *area)
@@ -323,7 +328,7 @@ static int map_lookup_elem(union bpf_attr *attr)
 		value_size = map->value_size;
 
 	err = -ENOMEM;
-	value = kmalloc(value_size, GFP_USER | __GFP_NOWARN);
+	value = bpf_area_alloc(value_size, 0);
 	if (!value)
 		goto free_key;
 
@@ -350,7 +355,7 @@ static int map_lookup_elem(union bpf_attr *attr)
 	err = 0;
 
 free_value:
-	kfree(value);
+	kvfree(value);
 free_key:
 	kfree(key);
 err_put:
@@ -399,7 +404,7 @@ static int map_update_elem(union bpf_attr *attr)
 		value_size = map->value_size;
 
 	err = -ENOMEM;
-	value = kmalloc(value_size, GFP_USER | __GFP_NOWARN);
+	value = bpf_area_alloc(value_size, 0);
 	if (!value)
 		goto free_key;
 
@@ -425,7 +430,7 @@ static int map_update_elem(union bpf_attr *attr)
 	preempt_enable();
 
 free_value:
-	kfree(value);
+	kvfree(value);
 free_key:
 	kfree(key);
 err_put:
