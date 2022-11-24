@@ -17,6 +17,7 @@
 #include <linux/log2.h>
 #include <linux/sched.h>
 #include <linux/mm.h>
+#include <linux/slab.h>
 #include <linux/vmstat.h>
 #include <linux/eventfd.h>
 #include <linux/swap.h>
