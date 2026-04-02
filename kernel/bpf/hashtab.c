@@ -482,11 +482,11 @@ static void pcpu_init_value(struct bpf_htab *htab, void __percpu *pptr,
 		int cpu;
 
 		for_each_possible_cpu(cpu) {
+			void *slot = per_cpu_ptr(pptr, cpu);
+
+			memset(slot, 0, size);
 			if (cpu == current_cpu)
-				bpf_long_memcpy(per_cpu_ptr(pptr, cpu), value,
-						size);
-			else
-				memset(per_cpu_ptr(pptr, cpu), 0, size);
+				memcpy(slot, value, htab->map.value_size);
 		}
 	} else {
 		pcpu_copy_value(htab, pptr, value, onallcpus);
