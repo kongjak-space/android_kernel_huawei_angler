@@ -82,6 +82,12 @@ config EVENT_TRACING
 	select CONTEXT_SWITCH_TRACER
 	bool
 
+config BPF_EVENTS
+	def_bool y
+	depends on BPF_SYSCALL && EVENT_TRACING && PERF_EVENTS
+	help
+	  Allow BPF tracepoint programs to attach to perf trace events.
+
 config GPU_TRACEPOINTS
 	bool
 
