@@ -193,6 +193,9 @@ int perf_trace_init(struct perf_event *p_event)
 void perf_trace_destroy(struct perf_event *p_event)
 {
 	mutex_lock(&event_mutex);
+#ifdef CONFIG_BPF_EVENTS
+	perf_event_detach_bpf_prog(p_event);
+#endif
 	perf_trace_event_close(p_event);
 	perf_trace_event_unreg(p_event);
 	mutex_unlock(&event_mutex);

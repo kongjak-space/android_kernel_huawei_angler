@@ -786,6 +786,7 @@ void bpf_prog_array_delete_safe(struct bpf_prog_array *array,
 int bpf_prog_array_copy(struct bpf_prog_array *old_array,
 			struct bpf_prog *exclude_prog,
 			struct bpf_prog *include_prog,
+			unsigned int limit,
 			struct bpf_prog_array **new_array)
 {
 	struct bpf_prog **prog, **next;
@@ -800,6 +801,9 @@ int bpf_prog_array_copy(struct bpf_prog_array *old_array,
 				count++;
 		}
 	}
+
+	if (include_prog && count >= limit)
+		return -E2BIG;
 
 	if (!count && !include_prog) {
 		*new_array = NULL;

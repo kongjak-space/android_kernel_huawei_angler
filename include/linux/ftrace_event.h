@@ -188,6 +188,9 @@ struct ftrace_event_class {
 #ifdef CONFIG_PERF_EVENTS
 	void			*perf_probe;
 #endif
+#ifdef CONFIG_BPF_EVENTS
+	unsigned int		bpf_ctx_size;	/* fixed bytes of a generated record */
+#endif
 	int			(*reg)(struct ftrace_event_call *event,
 				       enum trace_reg type, void *data);
 	int			(*define_fields)(struct ftrace_event_call *);
@@ -247,6 +250,9 @@ struct ftrace_event_call {
 #ifdef CONFIG_PERF_EVENTS
 	int				perf_refcount;
 	struct hlist_head __percpu	*perf_events;
+#endif
+#ifdef CONFIG_BPF_EVENTS
+	struct bpf_prog_array __rcu	*prog_array;
 #endif
 };
 
@@ -372,6 +378,29 @@ extern int  ftrace_profile_set_filter(struct perf_event *event, int event_id,
 extern void ftrace_profile_free_filter(struct perf_event *event);
 extern void *perf_trace_buf_prepare(int size, unsigned short type,
 				    struct pt_regs *regs, int *rctxp);
+
+#ifdef CONFIG_BPF_EVENTS
+int perf_event_attach_bpf_prog(struct perf_event *event, struct bpf_prog *prog);
+void perf_event_detach_bpf_prog(struct perf_event *event);
+bool perf_trace_bpf_filter(struct ftrace_event_call *call, void *entry, int rctx);
+
+static inline bool perf_trace_has_bpf(struct ftrace_event_call *call)
+{
+	/* Only a presence test; the reader dereferences the array under RCU. */
+	return READ_ONCE(call->prog_array) != NULL;
+}
+#else
+static inline bool perf_trace_has_bpf(struct ftrace_event_call *call)
+{
+	return false;
+}
+
+static inline bool perf_trace_bpf_filter(struct ftrace_event_call *call,
+					 void *entry, int rctx)
+{
+	return true;
+}
+#endif
 
 static inline void
 perf_trace_buf_submit(void *raw_data, int size, int rctx, u64 addr,

@@ -426,6 +426,9 @@ struct perf_event {
 
 #ifdef CONFIG_EVENT_TRACING
 	struct ftrace_event_call	*tp_event;
+#ifdef CONFIG_BPF_EVENTS
+	struct bpf_prog			*trace_prog;
+#endif
 	struct event_filter		*filter;
 #ifdef CONFIG_FUNCTION_TRACER
 	struct ftrace_ops               ftrace_ops;

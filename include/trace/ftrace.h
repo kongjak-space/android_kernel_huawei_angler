@@ -520,6 +520,13 @@ static inline notrace int ftrace_get_offsets_##call(			\
 #define _TRACE_PERF_INIT(call)
 #endif /* CONFIG_PERF_EVENTS */
 
+#ifdef CONFIG_BPF_EVENTS
+#define _TRACE_BPF_INIT(call)						\
+	.bpf_ctx_size		= offsetof(struct ftrace_raw_##call, __data),
+#else
+#define _TRACE_BPF_INIT(call)
+#endif
+
 #undef __entry
 #define __entry entry
 
@@ -642,6 +649,7 @@ static struct ftrace_event_class __used __refdata event_class_##call = { \
 	.probe			= ftrace_raw_event_##call,		\
 	.reg			= ftrace_event_reg,			\
 	_TRACE_PERF_INIT(call)						\
+	_TRACE_BPF_INIT(call)						\
 };
 
 #undef DEFINE_EVENT
@@ -714,6 +722,7 @@ perf_trace_##call(void *__data, proto)					\
 	struct hlist_head *head;					\
 	int __entry_size;						\
 	int __data_size;						\
+	bool __bpf = perf_trace_has_bpf(event_call);			\
 	int rctx;							\
 									\
 	perf_fetch_caller_regs(&__regs);				\
@@ -732,9 +741,17 @@ perf_trace_##call(void *__data, proto)					\
 	if (!entry)							\
 		return;							\
 									\
+	/* A BPF read can include padding between fixed fields. */	\
+	if (__bpf)							\
+		memset((char *)entry + sizeof(entry->ent), 0,		\
+		       offsetof(typeof(*entry), __data) - sizeof(entry->ent)); \
+									\
 	tstruct								\
 									\
 	{ assign; }							\
+									\
+	if (__bpf && !perf_trace_bpf_filter(event_call, entry, rctx))	\
+		return;							\
 									\
 	head = this_cpu_ptr(event_call->perf_events);			\
 	perf_trace_buf_submit(entry, __entry_size, rctx, __addr,	\
