@@ -1668,11 +1668,8 @@ static inline bool is_skb_forwardable(struct net_device *dev,
  * we have to clear all information in the skb that could
  * impact namespace isolation.
  */
-int dev_forward_skb(struct net_device *dev, struct sk_buff *skb)
+int ____dev_forward_skb(struct net_device *dev, struct sk_buff *skb)
 {
-	bool raw_ip = !dev->hard_header_len &&
-		      (dev->type == ARPHRD_RAWIP || dev->type == ARPHRD_NONE);
-
 	if (skb_shinfo(skb)->tx_flags & SKBTX_DEV_ZEROCOPY) {
 		if (skb_copy_ubufs(skb, GFP_ATOMIC))
 			goto drop;
@@ -1683,37 +1680,51 @@ int dev_forward_skb(struct net_device *dev, struct sk_buff *skb)
 	if (unlikely(!is_skb_forwardable(dev, skb)))
 		goto drop;
 
-	if (raw_ip) {
-		unsigned int version;
-
-		if (skb_network_offset(skb) || !pskb_may_pull(skb, 1))
-			goto drop;
-
-		version = skb->data[0] >> 4;
-		if ((skb->protocol != htons(ETH_P_IP) || version != 4) &&
-		    (skb->protocol != htons(ETH_P_IPV6) || version != 6))
-			goto drop;
-	} else if (unlikely(!pskb_may_pull(skb, ETH_HLEN))) {
-		goto drop;
-	}
-
 	skb->skb_iif = 0;
 	skb->dev = dev;
 	skb_dst_drop(skb);
 	skb->tstamp.tv64 = 0;
 	skb->pkt_type = PACKET_HOST;
-	if (raw_ip) {
-		skb_reset_mac_header(skb);
-		skb_reset_network_header(skb);
-		skb_reset_mac_len(skb);
-	} else {
-		skb->protocol = eth_type_trans(skb, dev);
-		skb_postpull_rcsum(skb, skb_mac_header(skb), ETH_HLEN);
-	}
 	skb->mark = 0;
 	secpath_reset(skb);
 	nf_reset(skb);
 	nf_reset_trace(skb);
+	return 0;
+
+drop:
+	atomic_long_inc(&dev->rx_dropped);
+	kfree_skb(skb);
+	return NET_RX_DROP;
+}
+EXPORT_SYMBOL_GPL(____dev_forward_skb);
+
+int dev_forward_skb(struct net_device *dev, struct sk_buff *skb)
+{
+	bool raw_ip = !dev->hard_header_len &&
+		      (dev->type == ARPHRD_RAWIP || dev->type == ARPHRD_NONE);
+	int ret = ____dev_forward_skb(dev, skb);
+
+	if (unlikely(ret))
+		return ret;
+
+	if (raw_ip) {
+		unsigned int version;
+
+		if (skb_network_offset(skb) || !pskb_may_pull(skb, 1))
+			goto drop;
+		version = skb->data[0] >> 4;
+		if ((skb->protocol != htons(ETH_P_IP) || version != 4) &&
+		    (skb->protocol != htons(ETH_P_IPV6) || version != 6))
+			goto drop;
+		skb_reset_mac_header(skb);
+		skb_reset_network_header(skb);
+		skb_reset_mac_len(skb);
+	} else {
+		if (unlikely(!pskb_may_pull(skb, ETH_HLEN)))
+			goto drop;
+		skb->protocol = eth_type_trans(skb, dev);
+		skb_postpull_rcsum(skb, skb_mac_header(skb), ETH_HLEN);
+	}
 	return netif_rx(skb);
 
 drop:

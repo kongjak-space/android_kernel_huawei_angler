@@ -29,6 +29,7 @@
 #include <linux/in.h>
 #include <linux/inet.h>
 #include <linux/netdevice.h>
+#include <linux/if_arp.h>
 #include <linux/if_packet.h>
 #include <linux/gfp.h>
 #include <net/ip.h>
@@ -1243,17 +1244,6 @@ static const struct bpf_func_proto bpf_get_socket_cookie_proto = {
 
 #define BPF_IS_REDIRECT_INGRESS(flags)	((flags) & 1)
 
-static inline int __bpf_rx_skb(struct net_device *dev, struct sk_buff *skb)
-{
-#ifdef CONFIG_NET_CLS_ACT
-	if ((G_TC_AT(skb->tc_verd) & AT_INGRESS) &&
-	    skb->ip_summed == CHECKSUM_COMPLETE)
-		skb->csum = csum_add(skb->csum,
-				    csum_partial(skb->data, skb->mac_len, 0));
-#endif
-	return dev_forward_skb(dev, skb);
-}
-
 static inline int __bpf_tx_skb(struct net_device *dev, struct sk_buff *skb)
 {
 	int ret;
@@ -1270,6 +1260,61 @@ static inline int __bpf_tx_skb(struct net_device *dev, struct sk_buff *skb)
 	__this_cpu_dec(xmit_recursion);
 
 	return ret;
+}
+
+static int __bpf_redirect_no_mac(struct sk_buff *skb, struct net_device *dev,
+				 bool ingress)
+{
+	unsigned int mlen = skb_network_offset(skb);
+	int ret;
+
+	if (unlikely(!pskb_may_pull(skb, mlen))) {
+		kfree_skb(skb);
+		return -EINVAL;
+	}
+	/* sch_handle_ingress() restores the L2 checksum before redirecting. */
+	skb_postpull_rcsum(skb, skb->data, mlen);
+	__skb_pull(skb, mlen);
+	skb_reset_mac_header(skb);
+	skb_reset_mac_len(skb);
+
+	if (!ingress)
+		return __bpf_tx_skb(dev, skb);
+
+	if (dev->type == ARPHRD_RAWIP || dev->type == ARPHRD_NONE)
+		return dev_forward_skb(dev, skb);
+
+	ret = ____dev_forward_skb(dev, skb);
+	return ret ? ret : netif_rx(skb);
+}
+
+static int __bpf_redirect_common(struct sk_buff *skb, struct net_device *dev,
+				 bool ingress)
+{
+	if (unlikely(dev->type == ARPHRD_ETHER &&
+		     (skb_network_offset(skb) < ETH_HLEN ||
+		      !pskb_may_pull(skb, ETH_HLEN)))) {
+		kfree_skb(skb);
+		return -EINVAL;
+	}
+
+	return ingress ? dev_forward_skb(dev, skb) : __bpf_tx_skb(dev, skb);
+}
+
+static int __bpf_redirect(struct sk_buff *skb, struct net_device *dev,
+			  bool ingress)
+{
+	switch (dev->type) {
+	case ARPHRD_TUNNEL:
+	case ARPHRD_TUNNEL6:
+	case ARPHRD_SIT:
+	case ARPHRD_IPGRE:
+	case ARPHRD_VOID:
+	case ARPHRD_NONE:
+		return __bpf_redirect_no_mac(skb, dev, ingress);
+	default:
+		return __bpf_redirect_common(skb, dev, ingress);
+	}
 }
 
 struct redirect_info {
@@ -1299,8 +1344,7 @@ int skb_do_redirect(struct sk_buff *skb)
 		return -EINVAL;
 	}
 
-	return BPF_IS_REDIRECT_INGRESS(ri->flags) ?
-	       __bpf_rx_skb(dev, skb) : __bpf_tx_skb(dev, skb);
+	return __bpf_redirect(skb, dev, BPF_IS_REDIRECT_INGRESS(ri->flags));
 }
 
 static const struct bpf_func_proto bpf_redirect_proto = {
