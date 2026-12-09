@@ -175,6 +175,19 @@ struct bpf_prog_aux {
 #endif
 };
 
+struct bpf_prog_array {
+	struct rcu_head rcu;
+	struct bpf_prog *progs[];
+};
+
+void bpf_prog_array_free(struct bpf_prog_array *array);
+void bpf_prog_array_delete_safe(struct bpf_prog_array *array,
+				struct bpf_prog *old_prog);
+int bpf_prog_array_copy(struct bpf_prog_array *old_array,
+			struct bpf_prog *exclude_prog,
+			struct bpf_prog *include_prog,
+			struct bpf_prog_array **new_array);
+
 #ifdef CONFIG_BPF_SYSCALL
 DECLARE_PER_CPU(int, bpf_prog_active);
 

@@ -751,6 +751,78 @@ void bpf_prog_select_runtime(struct bpf_prog *fp)
 }
 EXPORT_SYMBOL_GPL(bpf_prog_select_runtime);
 
+static unsigned int bpf_prog_ret1(const struct sk_buff *ctx,
+				  const struct bpf_insn *insn)
+{
+	return 1;
+}
+
+static struct bpf_prog dummy_bpf_prog = {
+	.bpf_func = bpf_prog_ret1,
+};
+
+void bpf_prog_array_free(struct bpf_prog_array *array)
+{
+	if (array)
+		kfree_rcu(array, rcu);
+}
+
+/* The writer holds the attachment lock. Readers can still traverse the
+ * old array, so replace a removed element without changing the terminator.
+ */
+void bpf_prog_array_delete_safe(struct bpf_prog_array *array,
+				struct bpf_prog *old_prog)
+{
+	struct bpf_prog **prog;
+
+	for (prog = array->progs; *prog; prog++) {
+		if (*prog == old_prog) {
+			WRITE_ONCE(*prog, &dummy_bpf_prog);
+			break;
+		}
+	}
+}
+
+int bpf_prog_array_copy(struct bpf_prog_array *old_array,
+			struct bpf_prog *exclude_prog,
+			struct bpf_prog *include_prog,
+			struct bpf_prog_array **new_array)
+{
+	struct bpf_prog **prog, **next;
+	struct bpf_prog_array *array;
+	unsigned int count = 0;
+
+	if (old_array) {
+		for (prog = old_array->progs; *prog; prog++) {
+			if (*prog == include_prog)
+				return -EEXIST;
+			if (*prog != exclude_prog && *prog != &dummy_bpf_prog)
+				count++;
+		}
+	}
+
+	if (!count && !include_prog) {
+		*new_array = NULL;
+		return 0;
+	}
+
+	array = kzalloc(sizeof(*array) + (count + !!include_prog + 1) *
+			sizeof(*next), GFP_KERNEL);
+	if (!array)
+		return -ENOMEM;
+
+	next = array->progs;
+	if (count)
+		for (prog = old_array->progs; *prog; prog++)
+			if (*prog != exclude_prog && *prog != &dummy_bpf_prog)
+				*next++ = *prog;
+	if (include_prog)
+		*next = include_prog;
+
+	*new_array = array;
+	return 0;
+}
+
 static void bpf_prog_free_deferred(struct work_struct *work)
 {
 	struct bpf_prog_aux *aux;
