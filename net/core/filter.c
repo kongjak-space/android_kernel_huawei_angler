@@ -1311,6 +1311,7 @@ static int __bpf_redirect(struct sk_buff *skb, struct net_device *dev,
 	case ARPHRD_IPGRE:
 	case ARPHRD_VOID:
 	case ARPHRD_NONE:
+	case ARPHRD_RAWIP:
 		return __bpf_redirect_no_mac(skb, dev, ingress);
 	default:
 		return __bpf_redirect_common(skb, dev, ingress);
