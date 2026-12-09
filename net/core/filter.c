@@ -1268,6 +1268,10 @@ static int __bpf_redirect_no_mac(struct sk_buff *skb, struct net_device *dev,
 	unsigned int mlen = skb_network_offset(skb);
 	int ret;
 
+	if (unlikely(skb->len <= mlen)) {
+		kfree_skb(skb);
+		return -ERANGE;
+	}
 	if (unlikely(!pskb_may_pull(skb, mlen))) {
 		kfree_skb(skb);
 		return -EINVAL;
