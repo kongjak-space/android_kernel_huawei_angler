@@ -166,6 +166,10 @@ enum bpf_func_id {
 	BPF_FUNC_map_lookup_elem, /* void *map_lookup_elem(&map, &key) */
 	BPF_FUNC_map_update_elem, /* int map_update_elem(&map, &key, &value, flags) */
 	BPF_FUNC_map_delete_elem, /* int map_delete_elem(&map, &key) */
+	BPF_FUNC_ktime_get_ns = 5,
+	BPF_FUNC_get_smp_processor_id = 8,
+	BPF_FUNC_get_current_pid_tgid = 14,
+	BPF_FUNC_get_current_uid_gid = 15,
 	BPF_FUNC_redirect = 23,
 	BPF_FUNC_skb_load_bytes = 26,
 	BPF_FUNC_skb_change_proto = 31,
